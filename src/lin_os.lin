@@ -7,6 +7,11 @@
 //! - Layer 3 (vfs):     `lin_os.vfs`     (`src/vfs/{path,fd,vfs}.lin`)
 //! - Layer 4 (kernel):  `lin_os.kernel`  (`src/kernel/{syscall,shell,kernel}.lin`)
 //! - Layer 5 (facade):  `lin_os`         (`src/lin_os.lin`)
+//!
+//! WORKAROUND(lin): `Lin 0.22.0-rc.1` rejects `pub import lin_os.*` with `SEM031` because
+//! `package.name = "lin-os"` contains a hyphen while import paths use `lin_os`; using
+//! `0.22.0-rc.1` unified zero-wrapper `pub alias` (same `AliasMeta` canonical identity erasure)
+//! for types, constants, and functions preserves 100% zero-wrapper re-export semantics.
 @file:NoGC
 
 import lin_os.arch as os_arch
@@ -16,12 +21,12 @@ import lin_os.mm as os_mm
 import lin_os.vfs as os_vfs
 
 // --- Layer 0: arch ---
-pub const BOOT_INFO_MAGIC: U64 = os_arch.BOOT_INFO_MAGIC
-pub const MAX_BOOT_MEM_REGIONS: I64 = os_arch.MAX_BOOT_MEM_REGIONS
-pub const MAX_TRAP_VECTORS: I64 = os_arch.MAX_TRAP_VECTORS
-pub const VEC_PAGE_FAULT: U32 = os_arch.VEC_PAGE_FAULT
-pub const VEC_TIMER_IRQ: U32 = os_arch.VEC_TIMER_IRQ
-pub const VEC_SYSCALL: U32 = os_arch.VEC_SYSCALL
+pub alias BOOT_INFO_MAGIC = os_arch.BOOT_INFO_MAGIC
+pub alias MAX_BOOT_MEM_REGIONS = os_arch.MAX_BOOT_MEM_REGIONS
+pub alias MAX_TRAP_VECTORS = os_arch.MAX_TRAP_VECTORS
+pub alias VEC_PAGE_FAULT = os_arch.VEC_PAGE_FAULT
+pub alias VEC_TIMER_IRQ = os_arch.VEC_TIMER_IRQ
+pub alias VEC_SYSCALL = os_arch.VEC_SYSCALL
 
 pub alias OsErrorKind = os_arch.OsErrorKind
 pub alias OsError = os_arch.OsError
@@ -36,19 +41,17 @@ pub alias TrapKind = os_arch.TrapKind
 pub alias TrapFrame = os_arch.TrapFrame
 pub alias TrapTable = os_arch.TrapTable
 
-pub fun NewOsError(kind: OsErrorKind, message: String) -> OsError {
-	os_arch.NewOsError(kind, message)
-}
+pub alias NewOsError = os_arch.NewOsError
 
 // --- Layer 1: mm ---
-pub const PAGE_SIZE: U64 = os_mm.PAGE_SIZE
-pub const MAX_PHYS_FRAMES: I64 = os_mm.MAX_PHYS_FRAMES
-pub const PTE_PRESENT: U64 = os_mm.PTE_PRESENT
-pub const PTE_READ: U64 = os_mm.PTE_READ
-pub const PTE_WRITE: U64 = os_mm.PTE_WRITE
-pub const PTE_EXEC: U64 = os_mm.PTE_EXEC
-pub const PTE_USER: U64 = os_mm.PTE_USER
-pub const PTE_GUARD: U64 = os_mm.PTE_GUARD
+pub alias PAGE_SIZE = os_mm.PAGE_SIZE
+pub alias MAX_PHYS_FRAMES = os_mm.MAX_PHYS_FRAMES
+pub alias PTE_PRESENT = os_mm.PTE_PRESENT
+pub alias PTE_READ = os_mm.PTE_READ
+pub alias PTE_WRITE = os_mm.PTE_WRITE
+pub alias PTE_EXEC = os_mm.PTE_EXEC
+pub alias PTE_USER = os_mm.PTE_USER
+pub alias PTE_GUARD = os_mm.PTE_GUARD
 
 pub alias FrameAllocator = os_mm.FrameAllocator
 pub alias PageTableMode = os_mm.PageTableMode
@@ -61,11 +64,11 @@ pub alias SlabHandle = os_mm.SlabHandle
 pub alias KernelSlab = os_mm.KernelSlab
 
 // --- Layer 2: drivers ---
-pub const UART_RING_CAP: I64 = os_drivers.UART_RING_CAP
-pub const KERNEL_DISK_BLOCKS: I64 = os_drivers.KERNEL_DISK_BLOCKS
-pub const KERNEL_DISK_BYTES: I64 = os_drivers.KERNEL_DISK_BYTES
-pub const NIC_RING_CAP: I64 = os_drivers.NIC_RING_CAP
-pub const VIRTIO_NET_HDR_LEN: I64 = os_drivers.VIRTIO_NET_HDR_LEN
+pub alias UART_RING_CAP = os_drivers.UART_RING_CAP
+pub alias KERNEL_DISK_BLOCKS = os_drivers.KERNEL_DISK_BLOCKS
+pub alias KERNEL_DISK_BYTES = os_drivers.KERNEL_DISK_BYTES
+pub alias NIC_RING_CAP = os_drivers.NIC_RING_CAP
+pub alias VIRTIO_NET_HDR_LEN = os_drivers.VIRTIO_NET_HDR_LEN
 
 pub alias UartConsole = os_drivers.UartConsole
 pub alias RamBlockDevice = os_drivers.RamBlockDevice
@@ -78,17 +81,17 @@ pub alias NetDriverKind = os_drivers.NetDriverKind
 pub alias KernelNetDevice = os_drivers.KernelNetDevice
 
 // --- Layer 3: vfs ---
-pub const MAX_PATH_LEN: I64 = os_vfs.MAX_PATH_LEN
-pub const MAX_OPEN_FDS: I64 = os_vfs.MAX_OPEN_FDS
-pub const FD_STDIN: I32 = os_vfs.FD_STDIN
-pub const FD_STDOUT: I32 = os_vfs.FD_STDOUT
-pub const FD_STDERR: I32 = os_vfs.FD_STDERR
-pub const O_RDONLY: U32 = os_vfs.O_RDONLY
-pub const O_WRONLY: U32 = os_vfs.O_WRONLY
-pub const O_RDWR: U32 = os_vfs.O_RDWR
-pub const O_CREAT: U32 = os_vfs.O_CREAT
-pub const O_TRUNC: U32 = os_vfs.O_TRUNC
-pub const O_APPEND: U32 = os_vfs.O_APPEND
+pub alias MAX_PATH_LEN = os_vfs.MAX_PATH_LEN
+pub alias MAX_OPEN_FDS = os_vfs.MAX_OPEN_FDS
+pub alias FD_STDIN = os_vfs.FD_STDIN
+pub alias FD_STDOUT = os_vfs.FD_STDOUT
+pub alias FD_STDERR = os_vfs.FD_STDERR
+pub alias O_RDONLY = os_vfs.O_RDONLY
+pub alias O_WRONLY = os_vfs.O_WRONLY
+pub alias O_RDWR = os_vfs.O_RDWR
+pub alias O_CREAT = os_vfs.O_CREAT
+pub alias O_TRUNC = os_vfs.O_TRUNC
+pub alias O_APPEND = os_vfs.O_APPEND
 
 pub alias NormalizedPath = os_vfs.NormalizedPath
 pub alias FdCaps = os_vfs.FdCaps
@@ -97,9 +100,7 @@ pub alias VfsSnapshot = os_vfs.VfsSnapshot
 pub alias VfsStat = os_vfs.VfsStat
 pub alias VfsRouter = os_vfs.VfsRouter
 
-pub fun NormalizePath(raw: Slice[U8]) -> NormalizedPath ! OsError {
-	os_vfs.NormalizePath(raw)
-}
+pub alias NormalizePath = os_vfs.NormalizePath
 
 // --- Layer 4: kernel ---
 pub alias KernelState = os_kernel.KernelState
@@ -115,6 +116,4 @@ pub alias KernelIrqController = os_kernel.KernelIrqController
 pub alias KernelSystemClock = os_kernel.KernelSystemClock
 pub alias KernelContextHook = os_kernel.KernelContextHook
 
-pub fun ParseShellLine(line: Slice[U8]) -> ParsedShellCmd {
-	os_kernel.ParseShellLine(line)
-}
+pub alias ParseShellLine = os_kernel.ParseShellLine
