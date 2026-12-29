@@ -1,0 +1,239 @@
+//! Zero-GC syscall ABI definitions, dispatch statistics, and `rtos` HAL adapters (Layer 4).
+@file:NoGC
+
+import lin_os.arch
+import rtos
+
+/// Kernel system call numbers supported by `LinKernel.DispatchSyscall`.
+pub enum SyscallNum {
+	SysRead
+	SysWrite
+	SysOpen
+	SysClose
+	SysYield
+	SysNetSend
+	SysNetRecv
+	SysGetPid
+	SysUptime
+	SysMkdir
+	SysUnlink
+}
+
+def SyscallNum: Eq, ToString {
+	pub fun Code(self) -> U8 {
+		match self {
+			.SysRead => 0u8
+			.SysWrite => 1u8
+			.SysOpen => 2u8
+			.SysClose => 3u8
+			.SysYield => 4u8
+			.SysNetSend => 5u8
+			.SysNetRecv => 6u8
+			.SysGetPid => 7u8
+			.SysUptime => 8u8
+			.SysMkdir => 9u8
+			.SysUnlink => 10u8
+		}
+	}
+
+	pub fun Eq(self, other: SyscallNum) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.SysRead => "sys_read"
+			.SysWrite => "sys_write"
+			.SysOpen => "sys_open"
+			.SysClose => "sys_close"
+			.SysYield => "sys_yield"
+			.SysNetSend => "sys_net_send"
+			.SysNetRecv => "sys_net_recv"
+			.SysGetPid => "sys_getpid"
+			.SysUptime => "sys_uptime"
+			.SysMkdir => "sys_mkdir"
+			.SysUnlink => "sys_unlink"
+		}
+	}
+}
+
+/// Structured return payload from `LinKernel.DispatchSyscall`.
+pub struct SyscallResult {
+	pub value: I64
+	pub srcIp: Array[U8, 4]
+	pub srcPort: U16
+}
+
+def SyscallResult {
+	pub fun Value(v: I64) -> SyscallResult {
+		SyscallResult{ value: v; srcIp: Array.Zero(); srcPort: 0u16 }
+	}
+}
+
+/// Result returned by `LinKernel.SysNetRecv`.
+pub struct NetRecvResult {
+	pub received: Bool
+	pub len: I64
+	pub srcIp: Array[U8, 4]
+	pub srcPort: U16
+}
+
+/// Cumulative syscall counters maintained by `LinKernel`.
+pub struct SyscallStats {
+	pub total: U64
+	pub reads: U64
+	pub writes: U64
+	pub opens: U64
+	pub closes: U64
+	pub yields: U64
+	pub netSends: U64
+	pub netRecvs: U64
+	pub misc: U64
+}
+
+def SyscallStats {
+	pub fun Zero() -> SyscallStats {
+		SyscallStats{
+			total: 0u64
+			reads: 0u64
+			writes: 0u64
+			opens: 0u64
+			closes: 0u64
+			yields: 0u64
+			netSends: 0u64
+			netRecvs: 0u64
+			misc: 0u64
+		}
+	}
+}
+
+/// `rtos.IrqController` implementation backed by `lin_os.arch.TrapTable`.
+pub struct KernelIrqController {
+	pub trapTable: arch.TrapTable
+}
+
+def KernelIrqController {
+	pub fun New(trapTable: arch.TrapTable) -> KernelIrqController {
+		KernelIrqController{ trapTable: trapTable }
+	}
+}
+
+def KernelIrqController: rtos.IrqController {
+	pub fun EnterCritical(var self) -> U32 {
+		self.trapTable.EnterCritical()
+	}
+
+	pub fun ExitCritical(var self, savedState: U32) {
+		self.trapTable.ExitCritical(savedState)
+	}
+
+	pub fun TriggerPendSv(var self) {
+		self.trapTable.TriggerSoftwareSwitch()
+	}
+
+	pub fun EnableIrq(var self, irq: U32) {
+		self.trapTable.EnableVector(irq)
+	}
+
+	pub fun DisableIrq(var self, irq: U32) {
+		self.trapTable.DisableVector(irq)
+	}
+}
+
+/// `rtos.SystemClock` implementation tracking monotonic kernel ticks and tickless wakeups.
+pub struct KernelSystemClock {
+	pub nowTicks: U64
+	pub freqHz: U64
+	pub nextWakeupDelta: U64
+	pub wakeupArmed: Bool
+	pub wfiCount: U64
+}
+
+def KernelSystemClock {
+	pub fun New(freqHz: U64) -> KernelSystemClock {
+		let hz = if freqHz == 0u64 { 1000u64 } else { freqHz }
+		KernelSystemClock{
+			nowTicks: 0u64
+			freqHz: hz
+			nextWakeupDelta: 0u64
+			wakeupArmed: false
+			wfiCount: 0u64
+		}
+	}
+
+	pub fun Advance(var self, deltaTicks: U64) {
+		self.nowTicks = self.nowTicks + deltaTicks
+	}
+
+	pub fun NowMs(self) -> U64 {
+		self.nowTicks * 1000u64 / self.freqHz
+	}
+}
+
+def KernelSystemClock: rtos.SystemClock {
+	pub fun NowTicks(self) -> U64 {
+		self.nowTicks
+	}
+
+	pub fun TickFreqHz(self) -> U64 {
+		self.freqHz
+	}
+
+	pub fun ProgramWakeup(var self, deltaTicks: U64) {
+		self.nextWakeupDelta = deltaTicks
+		self.wakeupArmed = true
+	}
+
+	pub fun WaitForInterrupt(var self) {
+		self.wfiCount += 1u64
+	}
+}
+
+/// `rtos.ContextHook` implementation recording kernel scheduling telemetry.
+pub struct KernelContextHook {
+	pub switchCount: U64
+	pub createCount: U64
+	pub exitCount: U64
+	pub idleCount: U64
+	pub totalIdleTicks: U64
+	pub lastFrom: I32
+	pub lastTo: I32
+}
+
+def KernelContextHook {
+	pub fun New() -> KernelContextHook {
+		KernelContextHook{
+			switchCount: 0u64
+			createCount: 0u64
+			exitCount: 0u64
+			idleCount: 0u64
+			totalIdleTicks: 0u64
+			lastFrom: rtos.INVALID_ID
+			lastTo: rtos.INVALID_ID
+		}
+	}
+}
+
+def KernelContextHook: rtos.ContextHook {
+	pub fun OnContextSwitch(var self, fromTask: I32, toTask: I32) {
+		self.switchCount += 1u64
+		self.lastFrom = fromTask
+		self.lastTo = toTask
+	}
+
+	pub fun OnTaskCreate(var self, taskId: I32, priority: U8) {
+		_ = taskId
+		_ = priority
+		self.createCount += 1u64
+	}
+
+	pub fun OnTaskExit(var self, taskId: I32) {
+		_ = taskId
+		self.exitCount += 1u64
+	}
+
+	pub fun OnIdle(var self, sleepTicks: U64) {
+		self.idleCount += 1u64
+		self.totalIdleTicks += sleepTicks
+	}
+}

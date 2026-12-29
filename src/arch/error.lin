@@ -1,0 +1,261 @@
+//! Structured error types and zero-GC byte/formatting helpers for `lin-os` (Layer 0 leaf).
+@file:NoGC
+
+/// Categorized error kinds returned across all `lin-os` kernel subsystems.
+pub enum OsErrorKind {
+	InvalidInput
+	OutOfRange
+	OutOfMemory
+	AlreadyMapped
+	NotMapped
+	PermissionDenied
+	GuardPageFault
+	AlignmentFault
+	NotFound
+	AlreadyExists
+	BadFd
+	TooManyOpenFiles
+	DeviceError
+	FsError
+	NetError
+	SchedError
+	InvalidState
+	Unsupported
+	Halted
+	BufferTooSmall
+	PathTraversal
+}
+
+def OsErrorKind: Eq, ToString {
+	pub fun Code(self) -> U8 {
+		match self {
+			.InvalidInput => 0u8
+			.OutOfRange => 1u8
+			.OutOfMemory => 2u8
+			.AlreadyMapped => 3u8
+			.NotMapped => 4u8
+			.PermissionDenied => 5u8
+			.GuardPageFault => 6u8
+			.AlignmentFault => 7u8
+			.NotFound => 8u8
+			.AlreadyExists => 9u8
+			.BadFd => 10u8
+			.TooManyOpenFiles => 11u8
+			.DeviceError => 12u8
+			.FsError => 13u8
+			.NetError => 14u8
+			.SchedError => 15u8
+			.InvalidState => 16u8
+			.Unsupported => 17u8
+			.Halted => 18u8
+			.BufferTooSmall => 19u8
+			.PathTraversal => 20u8
+		}
+	}
+
+	pub fun Eq(self, other: OsErrorKind) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "invalid_input"
+			.OutOfRange => "out_of_range"
+			.OutOfMemory => "out_of_memory"
+			.AlreadyMapped => "already_mapped"
+			.NotMapped => "not_mapped"
+			.PermissionDenied => "permission_denied"
+			.GuardPageFault => "guard_page_fault"
+			.AlignmentFault => "alignment_fault"
+			.NotFound => "not_found"
+			.AlreadyExists => "already_exists"
+			.BadFd => "bad_fd"
+			.TooManyOpenFiles => "too_many_open_files"
+			.DeviceError => "device_error"
+			.FsError => "fs_error"
+			.NetError => "net_error"
+			.SchedError => "sched_error"
+			.InvalidState => "invalid_state"
+			.Unsupported => "unsupported"
+			.Halted => "halted"
+			.BufferTooSmall => "buffer_too_small"
+			.PathTraversal => "path_traversal"
+		}
+	}
+}
+
+/// Structured zero-allocation kernel error.
+pub struct OsError {
+	pub kind: OsErrorKind
+	pub message: String
+}
+
+def OsError: ToString {
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}
+
+/// Constructs an `OsError` with a static diagnostic message.
+@Inline
+pub fun NewOsError(kind: OsErrorKind, message: String) -> OsError {
+	OsError{ kind: kind; message: message }
+}
+
+/// Overflow-safe bounds check verifying `[off .. off + need)` fits within `[0 .. totalLen)`.
+@Inline
+pub fun HasBytes(totalLen: I64, off: I64, need: I64) -> Bool {
+	if off < 0 || need < 0 || totalLen < off {
+		return false
+	}
+	totalLen - off >= need
+}
+
+/// Zero-fills `dst`.
+@Inline
+pub fun ZeroBytes(dst: Slice[U8]) {
+	let n = dst.Len()
+	var i: I64 = 0
+	for i < n {
+		dst[i] = 0u8
+		i += 1
+	}
+}
+
+/// Copies `n` bytes from `src[srcOff..srcOff+n]` into `dst[dstOff..dstOff+n]` with bounds checking.
+pub fun CopyBytes(dst: Slice[U8], dstOff: I64, src: Slice[U8], srcOff: I64, n: I64) -> Unit ! OsError {
+	if n == 0 {
+		return .Ok(.())
+	}
+	if !HasBytes(dst.Len(), dstOff, n) || !HasBytes(src.Len(), srcOff, n) {
+		return .Err(NewOsError(.BufferTooSmall, "lin-os: byte copy out of bounds"))
+	}
+	var i: I64 = 0
+	for i < n {
+		dst[dstOff + i] = src[srcOff + i]
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Compares two byte slices for exact byte equality.
+pub fun BytesEq(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Returns `true` if `buf` starts with `prefix`.
+pub fun BytesStartsWith(buf: Slice[U8], prefix: Slice[U8]) -> Bool {
+	if buf.Len() < prefix.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < prefix.Len() {
+		if buf[i] != prefix[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Appends `src` into `dst` starting at `pos`, returning the new cursor position (clamped to `dst.Len()`).
+pub fun AppendBytes(dst: Slice[U8], pos: I64, src: Slice[U8]) -> I64 {
+	if pos < 0 || pos >= dst.Len() {
+		return pos
+	}
+	let avail = dst.Len() - pos
+	let n = if src.Len() < avail { src.Len() } else { avail }
+	var i: I64 = 0
+	for i < n {
+		dst[pos + i] = src[i]
+		i += 1
+	}
+	pos + n
+}
+
+/// Appends a single byte into `dst` at `pos` if space remains.
+@Inline
+pub fun AppendByte(dst: Slice[U8], pos: I64, b: U8) -> I64 {
+	if pos < 0 || pos >= dst.Len() {
+		return pos
+	}
+	dst[pos] = b
+	pos + 1
+}
+
+/// Appends an unsigned 64-bit integer in base-10 ASCII into `dst` starting at `pos`.
+pub fun AppendU64Dec(dst: Slice[U8], pos: I64, val: U64) -> I64 {
+	if val == 0u64 {
+		return AppendByte(dst, pos, b'0')
+	}
+	var tmp: Array[U8, 24] = Array.Zero()
+	var n: I64 = 0
+	var v = val
+	for v > 0u64 {
+		tmp[n] = (b'0' as U64 + v % 10u64) as U8
+		v = v / 10u64
+		n += 1
+	}
+	var cur = pos
+	var i = n - 1
+	for i >= 0 {
+		cur = AppendByte(dst, cur, tmp[i])
+		i -= 1
+	}
+	cur
+}
+
+/// Appends a signed 64-bit integer in base-10 ASCII into `dst` starting at `pos`.
+pub fun AppendI64Dec(dst: Slice[U8], pos: I64, val: I64) -> I64 {
+	if val < 0 {
+		let p = AppendByte(dst, pos, b'-')
+		if val == -9223372036854775807 - 1 {
+			return AppendBytes(dst, p, b"9223372036854775808")
+		}
+		return AppendU64Dec(dst, p, -val as U64)
+	}
+	AppendU64Dec(dst, pos, val as U64)
+}
+
+/// Appends a single byte as two lowercase hex digits into `dst` at `pos`.
+pub fun AppendHexByte(dst: Slice[U8], pos: I64, b: U8) -> I64 {
+	let hex = b"0123456789abcdef"
+	var cur = AppendByte(dst, pos, hex[((b >> 4u8) & 0x0Fu8) as I64])
+	cur = AppendByte(dst, cur, hex[(b & 0x0Fu8) as I64])
+	cur
+}
+
+/// Appends a 4-byte IPv4 address (`a.b.c.d`) into `dst` at `pos`.
+pub fun AppendIpv4(dst: Slice[U8], pos: I64, ip: Array[U8, 4]) -> I64 {
+	var cur = AppendU64Dec(dst, pos, ip[0] as U64)
+	cur = AppendByte(dst, cur, b'.')
+	cur = AppendU64Dec(dst, cur, ip[1] as U64)
+	cur = AppendByte(dst, cur, b'.')
+	cur = AppendU64Dec(dst, cur, ip[2] as U64)
+	cur = AppendByte(dst, cur, b'.')
+	AppendU64Dec(dst, cur, ip[3] as U64)
+}
+
+/// Appends a 6-byte MAC address (`aa:bb:cc:dd:ee:ff`) into `dst` at `pos`.
+pub fun AppendMac(dst: Slice[U8], pos: I64, mac: Array[U8, 6]) -> I64 {
+	var cur = pos
+	var i: I64 = 0
+	for i < 6 {
+		if i > 0 {
+			cur = AppendByte(dst, cur, b':')
+		}
+		cur = AppendHexByte(dst, cur, mac[i])
+		i += 1
+	}
+	cur
+}

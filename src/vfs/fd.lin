@@ -1,0 +1,243 @@
+//! Zero-GC capability-based file descriptor table (`FdTable`) for `lin-os.vfs` (Layer 3).
+@file:NoGC
+
+import lin_os.arch
+
+/// Maximum open file descriptors across the kernel FD table (including stdin/stdout/stderr).
+pub const MAX_OPEN_FDS: I64 = 16
+
+/// Standard pre-opened console file descriptors.
+pub const FD_STDIN: I32 = 0i32
+pub const FD_STDOUT: I32 = 1i32
+pub const FD_STDERR: I32 = 2i32
+
+/// POSIX-style open mode and creation flags.
+pub const O_RDONLY: U32 = 1u32
+pub const O_WRONLY: U32 = 2u32
+pub const O_RDWR: U32 = 3u32
+pub const O_CREAT: U32 = 4u32
+pub const O_TRUNC: U32 = 8u32
+pub const O_APPEND: U32 = 16u32
+
+/// Fine-grained capability permissions attached to each open file descriptor.
+pub struct FdCaps {
+	pub canRead: Bool
+	pub canWrite: Bool
+	pub canSeek: Bool
+	pub canStat: Bool
+}
+
+def FdCaps {
+	pub fun ReadOnly() -> FdCaps {
+		FdCaps{
+			canRead: true
+			canWrite: false
+			canSeek: true
+			canStat: true
+		}
+	}
+
+	pub fun WriteOnly() -> FdCaps {
+		FdCaps{
+			canRead: false
+			canWrite: true
+			canSeek: true
+			canStat: true
+		}
+	}
+
+	pub fun ReadWrite() -> FdCaps {
+		FdCaps{
+			canRead: true
+			canWrite: true
+			canSeek: true
+			canStat: true
+		}
+	}
+
+	pub fun FromOpenFlags(flags: U32) -> FdCaps ! arch.OsError {
+		let access = flags & 3u32
+		if access == O_RDONLY {
+			return .Ok(FdCaps.ReadOnly())
+		}
+		if access == O_WRONLY {
+			return .Ok(FdCaps.WriteOnly())
+		}
+		if access == O_RDWR {
+			return .Ok(FdCaps.ReadWrite())
+		}
+		.Err(arch.NewOsError(.InvalidInput, "lin-os.vfs: open flags must include O_RDONLY, O_WRONLY, or O_RDWR"))
+	}
+}
+
+/// Backing target routed by a file descriptor.
+pub enum VfsTargetKind {
+	RootFs
+	DevConsole
+	DevNull
+	ProcUptime
+	ProcMeminfo
+}
+
+def VfsTargetKind: Eq {
+	pub fun Code(self) -> U8 {
+		match self {
+			.RootFs => 0u8
+			.DevConsole => 1u8
+			.DevNull => 2u8
+			.ProcUptime => 3u8
+			.ProcMeminfo => 4u8
+		}
+	}
+
+	pub fun Eq(self, other: VfsTargetKind) -> Bool {
+		self.Code() == other.Code()
+	}
+}
+
+/// Single slot in the kernel's static file descriptor table.
+pub struct FdEntry {
+	pub inUse: Bool
+	pub target: VfsTargetKind
+	pub path: NormalizedPath
+	pub offset: I64
+	pub appendMode: Bool
+	pub caps: FdCaps
+	pub ownerTaskId: I32
+}
+
+def FdEntry {
+	pub fun Empty() -> FdEntry {
+		FdEntry{
+			inUse: false
+			target: .RootFs
+			path: NormalizedPath.Root()
+			offset: 0
+			appendMode: false
+			caps: FdCaps.ReadOnly()
+			ownerTaskId: -1i32
+		}
+	}
+}
+
+/// Fixed-capacity zero-GC capability-checked file descriptor table.
+pub struct FdTable {
+	pub entries: Array[FdEntry, 16]
+	openCount: I64
+}
+
+def FdTable {
+	/// Initializes an `FdTable` with standard FDs `0` (stdin), `1` (stdout), and `2` (stderr)
+	/// bound to `/dev/console` with least-privilege capabilities.
+	pub fun New() -> FdTable {
+		var entries: Array[FdEntry, 16] = Array.Zero()
+		var i: I64 = 0
+		for i < MAX_OPEN_FDS {
+			entries[i] = FdEntry.Empty()
+			i += 1
+		}
+		let consolePath = match NormalizePath(b"/dev/console") {
+			.Ok(p) => p
+			.Err(_) => NormalizedPath.Root()
+		}
+		entries[0] = FdEntry{
+			inUse: true
+			target: .DevConsole
+			path: consolePath
+			offset: 0
+			appendMode: false
+			caps: FdCaps{
+				canRead: true
+				canWrite: false
+				canSeek: false
+				canStat: true
+			}
+			ownerTaskId: 0i32
+		}
+		entries[1] = FdEntry{
+			inUse: true
+			target: .DevConsole
+			path: consolePath
+			offset: 0
+			appendMode: false
+			caps: FdCaps{
+				canRead: false
+				canWrite: true
+				canSeek: false
+				canStat: true
+			}
+			ownerTaskId: 0i32
+		}
+		entries[2] = FdEntry{
+			inUse: true
+			target: .DevConsole
+			path: consolePath
+			offset: 0
+			appendMode: false
+			caps: FdCaps{
+				canRead: false
+				canWrite: true
+				canSeek: false
+				canStat: true
+			}
+			ownerTaskId: 0i32
+		}
+		FdTable{ entries: entries; openCount: 3 }
+	}
+
+	/// Allocates the lowest free user file descriptor slot (`>= 3`).
+	pub fun Alloc(
+		var self,
+		target: VfsTargetKind,
+		path: NormalizedPath,
+		caps: FdCaps,
+		appendMode: Bool,
+		ownerTaskId: I32,
+	) -> I32 ! arch.OsError {
+		var i: I64 = 3
+		for i < MAX_OPEN_FDS {
+			if !self.entries[i].inUse {
+				self.entries[i] = FdEntry{
+					inUse: true
+					target: target
+					path: path
+					offset: 0
+					appendMode: appendMode
+					caps: caps
+					ownerTaskId: ownerTaskId
+				}
+				self.openCount += 1
+				return .Ok(i as I32)
+			}
+			i += 1
+		}
+		.Err(arch.NewOsError(.TooManyOpenFiles, "lin-os.vfs: file descriptor table full"))
+	}
+
+	/// Returns `true` if `fd` is currently open.
+	pub fun IsOpen(self, fd: I32) -> Bool {
+		let idx = fd as I64
+		if idx < 0 || idx >= MAX_OPEN_FDS {
+			return false
+		}
+		self.entries[idx].inUse
+	}
+
+	/// Closes `fd` (standard console FDs 0..2 cannot be closed via user Close).
+	pub fun Close(var self, fd: I32) -> Unit ! arch.OsError {
+		let idx = fd as I64
+		if idx < 0 || idx >= MAX_OPEN_FDS || !self.entries[idx].inUse {
+			return .Err(arch.NewOsError(.BadFd, "lin-os.vfs: invalid or closed file descriptor"))
+		}
+		if idx < 3 {
+			return .Err(arch.NewOsError(.PermissionDenied, "lin-os.vfs: cannot close standard console fd"))
+		}
+		self.entries[idx] = FdEntry.Empty()
+		self.openCount -= 1
+		.Ok(.())
+	}
+
+	pub fun OpenCount(self) -> I64 {
+		self.openCount
+	}
+}

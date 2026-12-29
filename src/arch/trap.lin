@@ -1,0 +1,262 @@
+//! Architecture-neutral trap / interrupt descriptor table (IDT / VBAR_EL1 / stvec)
+//! and deterministic trap dispatch counters (`@file:NoGC`).
+@file:NoGC
+
+/// Maximum number of interrupt/exception vectors managed by `TrapTable`.
+pub const MAX_TRAP_VECTORS: I64 = 64
+
+/// Standard kernel trap vector assignments.
+pub const VEC_PAGE_FAULT: U32 = 14u32
+pub const VEC_GENERAL_PROTECTION: U32 = 13u32
+pub const VEC_ILLEGAL_INSN: U32 = 6u32
+pub const VEC_TIMER_IRQ: U32 = 32u32
+pub const VEC_SERIAL_IRQ: U32 = 36u32
+pub const VEC_BLK_IRQ: U32 = 40u32
+pub const VEC_NET_IRQ: U32 = 41u32
+pub const VEC_SOFTWARE_IRQ: U32 = 48u32
+pub const VEC_SYSCALL: U32 = 60u32
+
+/// Architectural trap/interrupt classification.
+pub enum TrapKind {
+	PageFault
+	GeneralProtection
+	IllegalInstruction
+	AlignmentCheck
+	Breakpoint
+	Syscall
+	TimerIrq
+	SerialIrq
+	BlkIrq
+	NetIrq
+	SoftwareIrq
+	ExternalIrq
+}
+
+def TrapKind: Eq, ToString {
+	pub fun Code(self) -> U8 {
+		match self {
+			.PageFault => 0u8
+			.GeneralProtection => 1u8
+			.IllegalInstruction => 2u8
+			.AlignmentCheck => 3u8
+			.Breakpoint => 4u8
+			.Syscall => 5u8
+			.TimerIrq => 6u8
+			.SerialIrq => 7u8
+			.BlkIrq => 8u8
+			.NetIrq => 9u8
+			.SoftwareIrq => 10u8
+			.ExternalIrq => 11u8
+		}
+	}
+
+	pub fun Eq(self, other: TrapKind) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.PageFault => "page_fault"
+			.GeneralProtection => "general_protection"
+			.IllegalInstruction => "illegal_instruction"
+			.AlignmentCheck => "alignment_check"
+			.Breakpoint => "breakpoint"
+			.Syscall => "syscall"
+			.TimerIrq => "timer_irq"
+			.SerialIrq => "serial_irq"
+			.BlkIrq => "blk_irq"
+			.NetIrq => "net_irq"
+			.SoftwareIrq => "software_irq"
+			.ExternalIrq => "external_irq"
+		}
+	}
+}
+
+/// Saved architectural register/exception frame passed into trap dispatch.
+pub struct TrapFrame {
+	pub vector: U32
+	pub kind: TrapKind
+	pub pc: U64
+	pub sp: U64
+	pub faultAddr: U64
+	pub errorCode: U64
+	pub fromUser: Bool
+}
+
+def TrapFrame {
+	pub fun New(vector: U32, kind: TrapKind, pc: U64, sp: U64, faultAddr: U64, fromUser: Bool) -> TrapFrame {
+		TrapFrame{
+			vector: vector
+			kind: kind
+			pc: pc
+			sp: sp
+			faultAddr: faultAddr
+			errorCode: 0u64
+			fromUser: fromUser
+		}
+	}
+}
+
+/// Single descriptor slot inside `TrapTable`.
+pub struct TrapVectorEntry {
+	pub registered: Bool
+	pub enabled: Bool
+	pub kind: TrapKind
+	pub handlerTag: U32
+	pub hitCount: U64
+}
+
+def TrapVectorEntry {
+	pub fun Empty() -> TrapVectorEntry {
+		TrapVectorEntry{
+			registered: false
+			enabled: false
+			kind: .ExternalIrq
+			handlerTag: 0u32
+			hitCount: 0u64
+		}
+	}
+}
+
+/// Deterministic zero-GC trap/interrupt descriptor table abstracting x86_64 IDT,
+/// AArch64 VBAR_EL1, and RISC-V `stvec`.
+pub struct TrapTable {
+	pub arch: ArchKind
+	vectors: Array[TrapVectorEntry, 64]
+	pub interruptsEnabled: Bool
+	pub criticalDepth: U32
+	pub enabledIrqMask: U64
+	pub totalTraps: U64
+	pub pendSvCount: U64
+	pub lastVector: U32
+	pub lastFaultAddr: U64
+}
+
+def TrapTable {
+	/// Creates an empty trap table for `arch` with interrupts masked.
+	pub fun New(arch: ArchKind) -> TrapTable {
+		var vecs: Array[TrapVectorEntry, 64] = Array.Zero()
+		var i: I64 = 0
+		for i < MAX_TRAP_VECTORS {
+			vecs[i] = TrapVectorEntry.Empty()
+			i += 1
+		}
+		TrapTable{
+			arch: arch
+			vectors: vecs
+			interruptsEnabled: false
+			criticalDepth: 0u32
+			enabledIrqMask: 0u64
+			totalTraps: 0u64
+			pendSvCount: 0u64
+			lastVector: 0u32
+			lastFaultAddr: 0u64
+		}
+	}
+
+	/// Registers default kernel exception, syscall, and device IRQ vectors.
+	pub fun RegisterKernelDefaults(var self) -> Unit ! OsError {
+		try self.RegisterVector(VEC_ILLEGAL_INSN, .IllegalInstruction, 100u32, true)
+		try self.RegisterVector(VEC_GENERAL_PROTECTION, .GeneralProtection, 101u32, true)
+		try self.RegisterVector(VEC_PAGE_FAULT, .PageFault, 102u32, true)
+		try self.RegisterVector(VEC_TIMER_IRQ, .TimerIrq, 200u32, true)
+		try self.RegisterVector(VEC_SERIAL_IRQ, .SerialIrq, 201u32, true)
+		try self.RegisterVector(VEC_BLK_IRQ, .BlkIrq, 202u32, true)
+		try self.RegisterVector(VEC_NET_IRQ, .NetIrq, 203u32, true)
+		try self.RegisterVector(VEC_SOFTWARE_IRQ, .SoftwareIrq, 204u32, true)
+		try self.RegisterVector(VEC_SYSCALL, .Syscall, 300u32, true)
+		.Ok(.())
+	}
+
+	/// Registers a trap handler descriptor at `vector` (`0..63`).
+	pub fun RegisterVector(var self, vector: U32, kind: TrapKind, handlerTag: U32, enable: Bool) -> Unit ! OsError {
+		if vector as I64 >= MAX_TRAP_VECTORS {
+			return .Err(NewOsError(.OutOfRange, "lin-os.arch: trap vector index out of range"))
+		}
+		let idx = vector as I64
+		self.vectors[idx] = TrapVectorEntry{
+			registered: true
+			enabled: enable
+			kind: kind
+			handlerTag: handlerTag
+			hitCount: 0u64
+		}
+		if enable {
+			self.enabledIrqMask = self.enabledIrqMask | (1u64 << (vector as U64))
+		}
+		.Ok(.())
+	}
+
+	/// Enables a previously registered trap/IRQ vector.
+	pub fun EnableVector(var self, vector: U32) {
+		if vector as I64 < MAX_TRAP_VECTORS {
+			self.vectors[vector as I64].enabled = true
+			self.enabledIrqMask = self.enabledIrqMask | (1u64 << (vector as U64))
+		}
+	}
+
+	/// Masks (disables) a trap/IRQ vector.
+	pub fun DisableVector(var self, vector: U32) {
+		if vector as I64 < MAX_TRAP_VECTORS {
+			self.vectors[vector as I64].enabled = false
+			self.enabledIrqMask = self.enabledIrqMask & ~(1u64 << (vector as U64))
+		}
+	}
+
+	/// Enables global CPU interrupt delivery.
+	pub fun EnableInterrupts(var self) {
+		self.interruptsEnabled = true
+	}
+
+	/// Disables global CPU interrupt delivery.
+	pub fun DisableInterrupts(var self) {
+		self.interruptsEnabled = false
+	}
+
+	/// Enters a nested critical section and returns the previous nesting depth.
+	pub fun EnterCritical(var self) -> U32 {
+		let prev = self.criticalDepth
+		self.criticalDepth += 1u32
+		prev
+	}
+
+	/// Restores a critical section nesting depth returned by `EnterCritical`.
+	pub fun ExitCritical(var self, saved: U32) {
+		self.criticalDepth = saved
+	}
+
+	/// Signals a deferred software context-switch trap (PendSV / MSIP).
+	pub fun TriggerSoftwareSwitch(var self) {
+		self.pendSvCount += 1u64
+		if self.vectors[VEC_SOFTWARE_IRQ as I64].registered {
+			self.vectors[VEC_SOFTWARE_IRQ as I64].hitCount += 1u64
+		}
+	}
+
+	/// Dispatches `frame` through the registered descriptor table, returning its `handlerTag`.
+	pub fun Dispatch(var self, frame: TrapFrame) -> U32 ! OsError {
+		if frame.vector as I64 >= MAX_TRAP_VECTORS {
+			return .Err(NewOsError(.OutOfRange, "lin-os.arch: trap vector out of range"))
+		}
+		let idx = frame.vector as I64
+		if !self.vectors[idx].registered {
+			return .Err(NewOsError(.NotFound, "lin-os.arch: unhandled trap vector"))
+		}
+		if !self.vectors[idx].enabled {
+			return .Err(NewOsError(.PermissionDenied, "lin-os.arch: trap vector is masked"))
+		}
+		self.vectors[idx].hitCount += 1u64
+		self.totalTraps += 1u64
+		self.lastVector = frame.vector
+		self.lastFaultAddr = frame.faultAddr
+		.Ok(self.vectors[idx].handlerTag)
+	}
+
+	/// Returns the number of traps observed on `vector`.
+	pub fun VectorHitCount(self, vector: U32) -> U64 {
+		if vector as I64 >= MAX_TRAP_VECTORS {
+			return 0u64
+		}
+		self.vectors[vector as I64].hitCount
+	}
+}

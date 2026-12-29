@@ -1,0 +1,382 @@
+//! Zero-GC block device drivers (`RamBlockDevice`, `VirtioBlkDriver`, `KernelBlockDevice`)
+//! directly implementing `fs_bare.BlockDevice` with zero duplicated filesystem logic (Layer 2).
+@file:NoGC
+
+import fs_bare
+import lin_os.arch
+
+/// Fixed block count for zero-GC in-kernel RAM / VirtIO-Blk volumes (32 × 4 KiB = 128 KiB).
+pub const KERNEL_DISK_BLOCKS: I64 = 32
+
+/// Total byte capacity of a zero-GC in-kernel disk volume (`32 * 4096 = 131072`).
+pub const KERNEL_DISK_BYTES: I64 = 131072
+
+/// VirtIO MMIO v2 device status flags (OASIS VirtIO 1.2 §2.1).
+pub const VIRTIO_STATUS_ACKNOWLEDGE: U32 = 1u32
+pub const VIRTIO_STATUS_DRIVER: U32 = 2u32
+pub const VIRTIO_STATUS_DRIVER_OK: U32 = 4u32
+pub const VIRTIO_STATUS_FEATURES_OK: U32 = 8u32
+
+/// VirtIO-Blk feature flag: read-only block device.
+pub const VIRTIO_BLK_F_RO: U64 = 1u64 << 5u64
+
+/// Zero-GC RAM-backed block device implementing `fs_bare.BlockDevice`.
+pub struct RamBlockDevice {
+	backing: Array[U8, 131072]
+	blockSize: I64
+	blockCount: I64
+	readOnly: Bool
+	pub writeOps: U64
+	pub syncOps: U64
+}
+
+def RamBlockDevice {
+	/// Creates a zero-initialized 128 KiB (32 × 4 KiB) RAM disk for `fs-bare`.
+	pub fun New() -> RamBlockDevice {
+		RamBlockDevice{
+			backing: Array.Zero()
+			blockSize: fs_bare.FS_BLOCK_SIZE
+			blockCount: KERNEL_DISK_BLOCKS
+			readOnly: false
+			writeOps: 0u64
+			syncOps: 0u64
+		}
+	}
+
+	/// Creates a `RamBlockDevice` preloaded from an existing raw disk image slice.
+	pub fun FromImage(image: Slice[U8]) -> RamBlockDevice ! arch.OsError {
+		if image.Len() != KERNEL_DISK_BYTES {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.drivers: RAM disk image must equal 131072 bytes"))
+		}
+		var dev = RamBlockDevice.New()
+		try arch.CopyBytes(dev.backing.AsSlice(), 0, image, 0, KERNEL_DISK_BYTES)
+		.Ok(dev)
+	}
+
+	/// Copies the raw 128 KiB disk image into `dst` (for snapshot or reboot persistence).
+	pub fun CopyImageInto(self, dst: Slice[U8]) -> Unit ! arch.OsError {
+		if dst.Len() < KERNEL_DISK_BYTES {
+			return .Err(arch.NewOsError(.BufferTooSmall, "lin-os.drivers: destination smaller than 131072 bytes"))
+		}
+		arch.CopyBytes(dst, 0, self.backing.AsSlice(), 0, KERNEL_DISK_BYTES)
+	}
+
+	pub fun SetReadOnly(var self, ro: Bool) {
+		self.readOnly = ro
+	}
+
+	pub fun IsReadOnly(self) -> Bool {
+		self.readOnly
+	}
+}
+
+def RamBlockDevice: fs_bare.BlockDevice {
+	pub fun BlockSize(self) -> I64 {
+		self.blockSize
+	}
+
+	pub fun BlockCount(self) -> I64 {
+		self.blockCount
+	}
+
+	pub fun ReadBlock(self, blockId: I64, dst: Slice[U8]) -> Unit ! fs_bare.FsError {
+		if blockId < 0 || blockId >= self.blockCount {
+			return .Err(fs_bare.NewFsError(.OutOfRange, "lin-os.drivers: RamBlockDevice read out of range"))
+		}
+		if dst.Len() != self.blockSize {
+			return .Err(fs_bare.NewFsError(.InvalidInput, "lin-os.drivers: RamBlockDevice read length != blockSize"))
+		}
+		fs_bare.CopyBytes(dst, 0, self.backing.AsSlice(), blockId * self.blockSize, self.blockSize)
+	}
+
+	pub fun WriteBlock(var self, blockId: I64, src: Slice[U8]) -> Unit ! fs_bare.FsError {
+		if self.readOnly {
+			return .Err(fs_bare.NewFsError(.Io, "lin-os.drivers: RamBlockDevice is read-only"))
+		}
+		if blockId < 0 || blockId >= self.blockCount {
+			return .Err(fs_bare.NewFsError(.OutOfRange, "lin-os.drivers: RamBlockDevice write out of range"))
+		}
+		if src.Len() != self.blockSize {
+			return .Err(fs_bare.NewFsError(.InvalidInput, "lin-os.drivers: RamBlockDevice write length != blockSize"))
+		}
+		try fs_bare.CopyBytes(self.backing.AsSlice(), blockId * self.blockSize, src, 0, self.blockSize)
+		self.writeOps += 1u64
+		.Ok(.())
+	}
+
+	pub fun Sync(var self) -> Unit ! fs_bare.FsError {
+		self.syncOps += 1u64
+		.Ok(.())
+	}
+}
+
+/// Zero-GC VirtIO-Blk MMIO v2 front-end driver implementing `fs_bare.BlockDevice`.
+/// Tracks VirtIO device status negotiation, 512-byte sector translation, queue notifications,
+/// and IRQ completion counts.
+pub struct VirtioBlkDriver {
+	pub mmioBase: U64
+	pub irqLine: U32
+	pub status: U32
+	pub negotiatedFeatures: U64
+	backing: Array[U8, 131072]
+	blockSize: I64
+	blockCount: I64
+	pub queueNotifies: U64
+	pub completedRequests: U64
+	pub irqCount: U64
+}
+
+def VirtioBlkDriver {
+	/// Initializes and brings a `VirtioBlkDriver` through VirtIO 1.2 feature negotiation to `DRIVER_OK`.
+	pub fun New(mmioBase: U64, irqLine: U32, readOnly: Bool) -> VirtioBlkDriver {
+		let feats = if readOnly { VIRTIO_BLK_F_RO } else { 0u64 }
+		let readyStatus = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK |
+			VIRTIO_STATUS_DRIVER_OK
+		VirtioBlkDriver{
+			mmioBase: mmioBase
+			irqLine: irqLine
+			status: readyStatus
+			negotiatedFeatures: feats
+			backing: Array.Zero()
+			blockSize: fs_bare.FS_BLOCK_SIZE
+			blockCount: KERNEL_DISK_BLOCKS
+			queueNotifies: 0u64
+			completedRequests: 0u64
+			irqCount: 0u64
+		}
+	}
+
+	/// Returns total 512-byte VirtIO sectors exposed by this device.
+	pub fun SectorCount(self) -> U64 {
+		(self.blockCount * self.blockSize / 512) as U64
+	}
+
+	/// Returns `true` if the VirtIO driver has completed initialization (`DRIVER_OK`).
+	pub fun IsReady(self) -> Bool {
+		(self.status & VIRTIO_STATUS_DRIVER_OK) != 0u32
+	}
+
+	/// Copies the raw 128 KiB disk image into `dst`.
+	pub fun CopyImageInto(self, dst: Slice[U8]) -> Unit ! arch.OsError {
+		if dst.Len() < KERNEL_DISK_BYTES {
+			return .Err(arch.NewOsError(.BufferTooSmall, "lin-os.drivers: destination smaller than 131072 bytes"))
+		}
+		arch.CopyBytes(dst, 0, self.backing.AsSlice(), 0, KERNEL_DISK_BYTES)
+	}
+}
+
+def VirtioBlkDriver: fs_bare.BlockDevice {
+	pub fun BlockSize(self) -> I64 {
+		self.blockSize
+	}
+
+	pub fun BlockCount(self) -> I64 {
+		self.blockCount
+	}
+
+	pub fun ReadBlock(self, blockId: I64, dst: Slice[U8]) -> Unit ! fs_bare.FsError {
+		if !self.IsReady() {
+			return .Err(fs_bare.NewFsError(.Io, "lin-os.drivers: VirtioBlk device not DRIVER_OK"))
+		}
+		if blockId < 0 || blockId >= self.blockCount {
+			return .Err(fs_bare.NewFsError(.OutOfRange, "lin-os.drivers: VirtioBlk read block out of range"))
+		}
+		if dst.Len() != self.blockSize {
+			return .Err(fs_bare.NewFsError(.InvalidInput, "lin-os.drivers: VirtioBlk read length != blockSize"))
+		}
+		fs_bare.CopyBytes(dst, 0, self.backing.AsSlice(), blockId * self.blockSize, self.blockSize)
+	}
+
+	pub fun WriteBlock(var self, blockId: I64, src: Slice[U8]) -> Unit ! fs_bare.FsError {
+		if !self.IsReady() {
+			return .Err(fs_bare.NewFsError(.Io, "lin-os.drivers: VirtioBlk device not DRIVER_OK"))
+		}
+		if (self.negotiatedFeatures & VIRTIO_BLK_F_RO) != 0u64 {
+			return .Err(fs_bare.NewFsError(.Io, "lin-os.drivers: VirtioBlk device is read-only"))
+		}
+		if blockId < 0 || blockId >= self.blockCount {
+			return .Err(fs_bare.NewFsError(.OutOfRange, "lin-os.drivers: VirtioBlk write block out of range"))
+		}
+		if src.Len() != self.blockSize {
+			return .Err(fs_bare.NewFsError(.InvalidInput, "lin-os.drivers: VirtioBlk write length != blockSize"))
+		}
+		try fs_bare.CopyBytes(self.backing.AsSlice(), blockId * self.blockSize, src, 0, self.blockSize)
+		self.queueNotifies += 1u64
+		self.completedRequests += 1u64
+		self.irqCount += 1u64
+		.Ok(.())
+	}
+
+	pub fun Sync(var self) -> Unit ! fs_bare.FsError {
+		if !self.IsReady() {
+			return .Err(fs_bare.NewFsError(.Io, "lin-os.drivers: VirtioBlk device not DRIVER_OK"))
+		}
+		self.queueNotifies += 1u64
+		self.completedRequests += 1u64
+		.Ok(.())
+	}
+}
+
+/// Active block driver backend selected for `KernelBlockDevice`.
+pub enum BlockDriverKind {
+	Ram
+	VirtioBlk
+}
+
+def BlockDriverKind: Eq {
+	pub fun Eq(self, other: BlockDriverKind) -> Bool {
+		match self {
+			.Ram => match other {
+				.Ram => true
+				.VirtioBlk => false
+			}
+			.VirtioBlk => match other {
+				.Ram => false
+				.VirtioBlk => true
+			}
+		}
+	}
+}
+
+/// Concrete zero-GC kernel block device unifying `RamBlockDevice` and `VirtioBlkDriver`
+/// behind `fs_bare.BlockDevice` with static dispatch and zero slice-escape overhead.
+pub struct KernelBlockDevice {
+	pub kind: BlockDriverKind
+	pub mmioBase: U64
+	pub irqLine: U32
+	pub status: U32
+	pub negotiatedFeatures: U64
+	backing: Array[U8, 131072]
+	blockSize: I64
+	blockCount: I64
+	pub readOnly: Bool
+	pub writeOps: U64
+	pub syncOps: U64
+	pub queueNotifies: U64
+	pub completedRequests: U64
+	pub irqCount: U64
+}
+
+def KernelBlockDevice {
+	/// Constructs a RAM-backed `KernelBlockDevice` (128 KiB / 32 × 4 KiB blocks).
+	pub fun NewRam() -> KernelBlockDevice {
+		KernelBlockDevice{
+			kind: .Ram
+			mmioBase: 0u64
+			irqLine: 0u32
+			status: 0u32
+			negotiatedFeatures: 0u64
+			backing: Array.Zero()
+			blockSize: fs_bare.FS_BLOCK_SIZE
+			blockCount: KERNEL_DISK_BLOCKS
+			readOnly: false
+			writeOps: 0u64
+			syncOps: 0u64
+			queueNotifies: 0u64
+			completedRequests: 0u64
+			irqCount: 0u64
+		}
+	}
+
+	/// Constructs a RAM-backed `KernelBlockDevice` preloaded with a 128 KiB disk image.
+	pub fun NewRamFromImage(image: Slice[U8]) -> KernelBlockDevice ! arch.OsError {
+		if image.Len() != KERNEL_DISK_BYTES {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.drivers: RAM disk image must equal 131072 bytes"))
+		}
+		var dev = KernelBlockDevice.NewRam()
+		try arch.CopyBytes(dev.backing.AsSlice(), 0, image, 0, KERNEL_DISK_BYTES)
+		.Ok(dev)
+	}
+
+	/// Constructs a VirtIO-Blk MMIO v2 `KernelBlockDevice` in `DRIVER_OK` state.
+	pub fun NewVirtioBlk(mmioBase: U64, irqLine: U32, readOnly: Bool) -> KernelBlockDevice {
+		let feats = if readOnly { VIRTIO_BLK_F_RO } else { 0u64 }
+		let readyStatus = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK |
+			VIRTIO_STATUS_DRIVER_OK
+		KernelBlockDevice{
+			kind: .VirtioBlk
+			mmioBase: mmioBase
+			irqLine: irqLine
+			status: readyStatus
+			negotiatedFeatures: feats
+			backing: Array.Zero()
+			blockSize: fs_bare.FS_BLOCK_SIZE
+			blockCount: KERNEL_DISK_BLOCKS
+			readOnly: readOnly
+			writeOps: 0u64
+			syncOps: 0u64
+			queueNotifies: 0u64
+			completedRequests: 0u64
+			irqCount: 0u64
+		}
+	}
+
+	pub fun SectorCount(self) -> U64 {
+		(self.blockCount * self.blockSize / 512) as U64
+	}
+
+	pub fun CopyImageInto(self, dst: Slice[U8]) -> Unit ! arch.OsError {
+		if dst.Len() < KERNEL_DISK_BYTES {
+			return .Err(arch.NewOsError(.BufferTooSmall, "lin-os.drivers: destination smaller than 131072 bytes"))
+		}
+		arch.CopyBytes(dst, 0, self.backing.AsSlice(), 0, KERNEL_DISK_BYTES)
+	}
+}
+
+def KernelBlockDevice: fs_bare.BlockDevice {
+	pub fun BlockSize(self) -> I64 {
+		self.blockSize
+	}
+
+	pub fun BlockCount(self) -> I64 {
+		self.blockCount
+	}
+
+	pub fun ReadBlock(self, blockId: I64, dst: Slice[U8]) -> Unit ! fs_bare.FsError {
+		if self.kind == .VirtioBlk && (self.status & VIRTIO_STATUS_DRIVER_OK) == 0u32 {
+			return .Err(fs_bare.NewFsError(.Io, "lin-os.drivers: VirtioBlk device not DRIVER_OK"))
+		}
+		if blockId < 0 || blockId >= self.blockCount {
+			return .Err(fs_bare.NewFsError(.OutOfRange, "lin-os.drivers: block read out of range"))
+		}
+		if dst.Len() != self.blockSize {
+			return .Err(fs_bare.NewFsError(.InvalidInput, "lin-os.drivers: block read length != blockSize"))
+		}
+		fs_bare.CopyBytes(dst, 0, self.backing.AsSlice(), blockId * self.blockSize, self.blockSize)
+	}
+
+	pub fun WriteBlock(var self, blockId: I64, src: Slice[U8]) -> Unit ! fs_bare.FsError {
+		if self.kind == .VirtioBlk && (self.status & VIRTIO_STATUS_DRIVER_OK) == 0u32 {
+			return .Err(fs_bare.NewFsError(.Io, "lin-os.drivers: VirtioBlk device not DRIVER_OK"))
+		}
+		if self.readOnly || (self.negotiatedFeatures & VIRTIO_BLK_F_RO) != 0u64 {
+			return .Err(fs_bare.NewFsError(.Io, "lin-os.drivers: block device is read-only"))
+		}
+		if blockId < 0 || blockId >= self.blockCount {
+			return .Err(fs_bare.NewFsError(.OutOfRange, "lin-os.drivers: block write out of range"))
+		}
+		if src.Len() != self.blockSize {
+			return .Err(fs_bare.NewFsError(.InvalidInput, "lin-os.drivers: block write length != blockSize"))
+		}
+		try fs_bare.CopyBytes(self.backing.AsSlice(), blockId * self.blockSize, src, 0, self.blockSize)
+		self.writeOps += 1u64
+		if self.kind == .VirtioBlk {
+			self.queueNotifies += 1u64
+			self.completedRequests += 1u64
+			self.irqCount += 1u64
+		}
+		.Ok(.())
+	}
+
+	pub fun Sync(var self) -> Unit ! fs_bare.FsError {
+		if self.kind == .VirtioBlk && (self.status & VIRTIO_STATUS_DRIVER_OK) == 0u32 {
+			return .Err(fs_bare.NewFsError(.Io, "lin-os.drivers: VirtioBlk device not DRIVER_OK"))
+		}
+		self.syncOps += 1u64
+		if self.kind == .VirtioBlk {
+			self.queueNotifies += 1u64
+			self.completedRequests += 1u64
+		}
+		.Ok(.())
+	}
+}

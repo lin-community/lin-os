@@ -1,0 +1,249 @@
+//! Zero-GC bounded kernel bump allocator and fixed-class slab allocator (`@file:NoGC`, Layer 1).
+@file:NoGC
+
+import lin_os.arch
+
+/// Capacity in bytes of the fixed early-boot bump arena (4 KiB).
+pub const BUMP_ARENA_CAP: I64 = 4096
+
+/// Small slab slot size in bytes (64 B).
+pub const SLAB_SMALL_SIZE: I64 = 64
+
+/// Number of 64-byte slots in the small slab class.
+pub const SLAB_SMALL_COUNT: I64 = 64
+
+/// Medium slab slot size in bytes (256 B).
+pub const SLAB_MEDIUM_SIZE: I64 = 256
+
+/// Number of 256-byte slots in the medium slab class.
+pub const SLAB_MEDIUM_COUNT: I64 = 32
+
+/// Handle referencing an allocated object inside `KernelSlab`.
+pub struct SlabHandle {
+	pub classId: U8
+	pub slotIdx: I32
+	pub capacity: I64
+}
+
+/// Deterministic zero-GC monotonic bump allocator for early-boot kernel structures.
+pub struct BumpAllocator {
+	cursor: I64
+	allocCount: U64
+	buf: Array[U8, 4096]
+}
+
+def BumpAllocator {
+	pub fun New() -> BumpAllocator {
+		BumpAllocator{ cursor: 0; allocCount: 0u64; buf: Array.Zero() }
+	}
+
+	/// Allocates `size` bytes aligned to power-of-two `align`, returning the arena byte offset.
+	pub fun Alloc(var self, size: I64, align: I64) -> I64 ! arch.OsError {
+		if size <= 0 || align <= 0 || (align & align - 1) != 0 {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.mm: invalid bump size or non-power-of-two alignment"))
+		}
+		let mask = align - 1
+		let aligned = self.cursor + mask & ~mask
+		if aligned < self.cursor || aligned > BUMP_ARENA_CAP || size > BUMP_ARENA_CAP - aligned {
+			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: bump arena exhausted"))
+		}
+		self.cursor = aligned + size
+		self.allocCount += 1u64
+		.Ok(aligned)
+	}
+
+	/// Writes `src` into the bump arena starting at `offset` with bounds validation.
+	pub fun WriteAt(var self, offset: I64, src: Slice[U8]) -> Unit ! arch.OsError {
+		if !arch.HasBytes(self.cursor, offset, src.Len()) {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: bump write out of allocated bounds"))
+		}
+		arch.CopyBytes(self.buf.AsSlice(), offset, src, 0, src.Len())
+	}
+
+	/// Reads `dst.Len()` bytes from the bump arena starting at `offset`.
+	pub fun ReadAt(self, offset: I64, dst: Slice[U8]) -> Unit ! arch.OsError {
+		if !arch.HasBytes(self.cursor, offset, dst.Len()) {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: bump read out of allocated bounds"))
+		}
+		arch.CopyBytes(dst, 0, self.buf.AsSlice(), offset, dst.Len())
+	}
+
+	/// Resets the bump cursor to zero and zeroes the arena.
+	pub fun Reset(var self) {
+		arch.ZeroBytes(self.buf.AsSlice()[0..self.cursor])
+		self.cursor = 0
+	}
+
+	pub fun UsedBytes(self) -> I64 {
+		self.cursor
+	}
+
+	pub fun RemainingBytes(self) -> I64 {
+		BUMP_ARENA_CAP - self.cursor
+	}
+
+	pub fun AllocCount(self) -> U64 {
+		self.allocCount
+	}
+}
+
+/// Deterministic zero-GC two-class kernel slab allocator (64 × 64 B + 32 × 256 B = 12 KiB).
+pub struct KernelSlab {
+	smallMask: U64
+	mediumMask: U32
+	smallUsed: I64
+	mediumUsed: I64
+	pub allocCount: U64
+	pub freeCount: U64
+	smallPool: Array[U8, 4096]
+	mediumPool: Array[U8, 8192]
+}
+
+def KernelSlab {
+	pub fun New() -> KernelSlab {
+		KernelSlab{
+			smallMask: 0u64
+			mediumMask: 0u32
+			smallUsed: 0
+			mediumUsed: 0
+			allocCount: 0u64
+			freeCount: 0u64
+			smallPool: Array.Zero()
+			mediumPool: Array.Zero()
+		}
+	}
+
+	/// Allocates a slab slot capable of holding `size` bytes (`1..256`).
+	pub fun Alloc(var self, size: I64) -> SlabHandle ! arch.OsError {
+		if size <= 0 || size > SLAB_MEDIUM_SIZE {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: slab allocation size out of range [1, 256]"))
+		}
+		if size <= SLAB_SMALL_SIZE && self.smallUsed < SLAB_SMALL_COUNT {
+			var i: I64 = 0
+			for i < SLAB_SMALL_COUNT {
+				let bit = 1u64 << (i as U64)
+				if (self.smallMask & bit) == 0u64 {
+					self.smallMask = self.smallMask | bit
+					self.smallUsed += 1
+					self.allocCount += 1u64
+					let off = i * SLAB_SMALL_SIZE
+					arch.ZeroBytes(self.smallPool.AsSlice()[off..off + SLAB_SMALL_SIZE])
+					return .Ok(SlabHandle{ classId: 0u8; slotIdx: i as I32; capacity: SLAB_SMALL_SIZE })
+				}
+				i += 1
+			}
+		}
+		if self.mediumUsed < SLAB_MEDIUM_COUNT {
+			var i: I64 = 0
+			for i < SLAB_MEDIUM_COUNT {
+				let bit = 1u32 << (i as U32)
+				if (self.mediumMask & bit) == 0u32 {
+					self.mediumMask = self.mediumMask | bit
+					self.mediumUsed += 1
+					self.allocCount += 1u64
+					let off = i * SLAB_MEDIUM_SIZE
+					arch.ZeroBytes(self.mediumPool.AsSlice()[off..off + SLAB_MEDIUM_SIZE])
+					return .Ok(SlabHandle{ classId: 1u8; slotIdx: i as I32; capacity: SLAB_MEDIUM_SIZE })
+				}
+				i += 1
+			}
+		}
+		.Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: kernel slab exhausted"))
+	}
+
+	/// Frees a previously allocated slab slot, zeroing its backing memory and rejecting double-free.
+	pub fun Free(var self, handle: SlabHandle) -> Unit ! arch.OsError {
+		let idx = handle.slotIdx as I64
+		if handle.classId == 0u8 {
+			if idx < 0 || idx >= SLAB_SMALL_COUNT {
+				return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: invalid small slab slot"))
+			}
+			let bit = 1u64 << (idx as U64)
+			if (self.smallMask & bit) == 0u64 {
+				return .Err(arch.NewOsError(.InvalidState, "lin-os.mm: double free of small slab slot"))
+			}
+			let off = idx * SLAB_SMALL_SIZE
+			arch.ZeroBytes(self.smallPool.AsSlice()[off..off + SLAB_SMALL_SIZE])
+			self.smallMask = self.smallMask & ~bit
+			self.smallUsed -= 1
+			self.freeCount += 1u64
+			return .Ok(.())
+		}
+		if handle.classId == 1u8 {
+			if idx < 0 || idx >= SLAB_MEDIUM_COUNT {
+				return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: invalid medium slab slot"))
+			}
+			let bit = 1u32 << (idx as U32)
+			if (self.mediumMask & bit) == 0u32 {
+				return .Err(arch.NewOsError(.InvalidState, "lin-os.mm: double free of medium slab slot"))
+			}
+			let off = idx * SLAB_MEDIUM_SIZE
+			arch.ZeroBytes(self.mediumPool.AsSlice()[off..off + SLAB_MEDIUM_SIZE])
+			self.mediumMask = self.mediumMask & ~bit
+			self.mediumUsed -= 1
+			self.freeCount += 1u64
+			return .Ok(.())
+		}
+		.Err(arch.NewOsError(.InvalidInput, "lin-os.mm: unknown slab class"))
+	}
+
+	/// Writes `src` into the slab object referenced by `handle` at byte offset `offset`.
+	pub fun WriteObject(var self, handle: SlabHandle, offset: I64, src: Slice[U8]) -> Unit ! arch.OsError {
+		let idx = handle.slotIdx as I64
+		if handle.classId == 0u8 {
+			if idx < 0 || idx >= SLAB_SMALL_COUNT || (self.smallMask & (1u64 << (idx as U64))) == 0u64 {
+				return .Err(arch.NewOsError(.InvalidState, "lin-os.mm: write to unallocated small slab slot"))
+			}
+			if !arch.HasBytes(SLAB_SMALL_SIZE, offset, src.Len()) {
+				return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: write exceeds small slab slot bounds"))
+			}
+			return arch.CopyBytes(self.smallPool.AsSlice(), idx * SLAB_SMALL_SIZE + offset, src, 0, src.Len())
+		}
+		if handle.classId == 1u8 {
+			if idx < 0 || idx >= SLAB_MEDIUM_COUNT || (self.mediumMask & (1u32 << (idx as U32))) == 0u32 {
+				return .Err(arch.NewOsError(.InvalidState, "lin-os.mm: write to unallocated medium slab slot"))
+			}
+			if !arch.HasBytes(SLAB_MEDIUM_SIZE, offset, src.Len()) {
+				return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: write exceeds medium slab slot bounds"))
+			}
+			return arch.CopyBytes(self.mediumPool.AsSlice(), idx * SLAB_MEDIUM_SIZE + offset, src, 0, src.Len())
+		}
+		.Err(arch.NewOsError(.InvalidInput, "lin-os.mm: unknown slab class"))
+	}
+
+	/// Reads `dst.Len()` bytes from the slab object referenced by `handle` at byte offset `offset`.
+	pub fun ReadObject(self, handle: SlabHandle, offset: I64, dst: Slice[U8]) -> Unit ! arch.OsError {
+		let idx = handle.slotIdx as I64
+		if handle.classId == 0u8 {
+			if idx < 0 || idx >= SLAB_SMALL_COUNT || (self.smallMask & (1u64 << (idx as U64))) == 0u64 {
+				return .Err(arch.NewOsError(.InvalidState, "lin-os.mm: read from unallocated small slab slot"))
+			}
+			if !arch.HasBytes(SLAB_SMALL_SIZE, offset, dst.Len()) {
+				return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: read exceeds small slab slot bounds"))
+			}
+			return arch.CopyBytes(dst, 0, self.smallPool.AsSlice(), idx * SLAB_SMALL_SIZE + offset, dst.Len())
+		}
+		if handle.classId == 1u8 {
+			if idx < 0 || idx >= SLAB_MEDIUM_COUNT || (self.mediumMask & (1u32 << (idx as U32))) == 0u32 {
+				return .Err(arch.NewOsError(.InvalidState, "lin-os.mm: read from unallocated medium slab slot"))
+			}
+			if !arch.HasBytes(SLAB_MEDIUM_SIZE, offset, dst.Len()) {
+				return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: read exceeds medium slab slot bounds"))
+			}
+			return arch.CopyBytes(dst, 0, self.mediumPool.AsSlice(), idx * SLAB_MEDIUM_SIZE + offset, dst.Len())
+		}
+		.Err(arch.NewOsError(.InvalidInput, "lin-os.mm: unknown slab class"))
+	}
+
+	pub fun LiveObjects(self) -> I64 {
+		self.smallUsed + self.mediumUsed
+	}
+
+	pub fun UsedBytes(self) -> I64 {
+		self.smallUsed * SLAB_SMALL_SIZE + self.mediumUsed * SLAB_MEDIUM_SIZE
+	}
+
+	pub fun TotalBytes(self) -> I64 {
+		SLAB_SMALL_COUNT * SLAB_SMALL_SIZE + SLAB_MEDIUM_COUNT * SLAB_MEDIUM_SIZE
+	}
+}

@@ -1,0 +1,103 @@
+@file:When(BuildTarget.IS_TEST)
+
+import lin_os.drivers
+import lin_os.kernel
+import lin_os.mm
+import lin_os.vfs
+import net_bare
+import std.testing
+
+struct BenchPtState {
+	pt: mm.PageTable
+	seq: U64
+}
+
+@Bench
+fun BenchOsPageTableMapTranslateUnmap(b: ^testing.Bench) {
+	let st = box BenchPtState{ pt: mm.PageTable.New(.FourLevel); seq: 0u64 }
+	let baseVa = 0x0000_0000_0040_0000u64
+	let basePa = 0x0000_0000_0100_0000u64
+	let flags = mm.PageFlags.UserRw()
+	b.Iter { =>
+		let slot = (*st).seq & 63u64
+		let va = baseVa + slot * mm.PAGE_SIZE
+		let pa = basePa + slot * mm.PAGE_SIZE
+		_ = (*st).pt.MapPage(va, pa, flags)
+		let translated = match (*st).pt.Translate(va + 0x123u64) {
+			.Ok(r) => r.physAddr
+			.Err(_) => 0u64
+		}
+		_ = (*st).pt.UnmapPage(va)
+		(*st).seq += 1u64
+		b.Keep(translated)
+	}
+}
+
+@Bench
+fun BenchOsSyscallDispatch(b: ^testing.Bench) {
+	let blkBox = box drivers.KernelBlockDevice.NewRam()
+	let cfg = kernel.KernelConfig.Default(.Aarch64, 0x4000_0000u64, 256u64 * 1024u64)
+	let nicBox = box drivers.KernelNetDevice.NewLoopback(cfg.netConfig.mac, net_bare.DEFAULT_MTU, true)
+	let kBox = box (match kernel.LinKernel.Boot(cfg, var *blkBox, *nicBox) {
+		.Ok(k) => k
+		.Err(e) => panic e.ToString()
+	})
+	let nullFd = match (*kBox).SysOpen(b"/dev/null", vfs.O_RDWR) {
+		.Ok(fd) => fd
+		.Err(e) => panic e.ToString()
+	}
+	let ip: Array[U8, 4] = Array.Zero()
+	let out: Array[U8, 16] = Array.Zero()
+	b.Iter { =>
+		let r1 = match (*kBox).DispatchSyscall(.SysWrite, nullFd, 0u32, b"", b"syscall-bench", out.AsSlice(), ip, 0u16) {
+			.Ok(r) => r.value
+			.Err(_) => -1
+		}
+		let r2 = match (*kBox).DispatchSyscall(.SysGetPid, 0i32, 0u32, b"", b"", out.AsSlice(), ip, 0u16) {
+			.Ok(r) => r.value
+			.Err(_) => -1
+		}
+		b.Keep(r1 + r2)
+	}
+}
+
+@Bench
+fun BenchOsVfsReadWrite(b: ^testing.Bench) {
+	let blkBox = box drivers.KernelBlockDevice.NewRam()
+	let cfg = kernel.KernelConfig.Default(.Aarch64, 0x4000_0000u64, 256u64 * 1024u64)
+	let nicBox = box drivers.KernelNetDevice.NewLoopback(cfg.netConfig.mac, net_bare.DEFAULT_MTU, true)
+	let kBox = box (match kernel.LinKernel.Boot(cfg, var *blkBox, *nicBox) {
+		.Ok(k) => k
+		.Err(e) => panic e.ToString()
+	})
+	let fd = match (*kBox).SysOpen(b"/bench.bin", vfs.O_RDWR | vfs.O_CREAT | vfs.O_TRUNC) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	_ = (*kBox).SysWrite(fd, b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	_ = (*kBox).SysClose(fd)
+
+	let rdBuf: Array[U8, 64] = Array.Zero()
+	let payload = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	b.Iter { =>
+		let wfd = match (*kBox).SysOpen(b"/bench.bin", vfs.O_WRONLY | vfs.O_TRUNC) {
+			.Ok(f) => f
+			.Err(_) => -1i32
+		}
+		let wn = match (*kBox).SysWrite(wfd, payload) {
+			.Ok(c) => c
+			.Err(_) => 0
+		}
+		_ = (*kBox).SysClose(wfd)
+		let rfd = match (*kBox).SysOpen(b"/bench.bin", vfs.O_RDONLY) {
+			.Ok(f) => f
+			.Err(_) => -1i32
+		}
+		let rn = match (*kBox).SysRead(rfd, rdBuf.AsSlice()) {
+			.Ok(c) => c
+			.Err(_) => 0
+		}
+		_ = (*kBox).SysClose(rfd)
+		b.Keep(wn + rn)
+	}
+}

@@ -1,0 +1,578 @@
+//! Zero-GC network interface drivers (`LoopbackNicDriver`, `VirtioNetDriver`, `KernelNetDevice`)
+//! directly implementing `net_bare.NetDevice` with zero duplicated TCP/IP logic (Layer 2).
+@file:NoGC
+
+import lin_os.arch
+import net_bare
+
+/// Maximum Ethernet frame length buffered by NIC rings.
+pub const NIC_MAX_FRAME_LEN: I64 = 1600
+
+/// Fixed number of frames queued per direction in `LoopbackNicDriver` and `VirtioNetDriver`.
+pub const NIC_RING_CAP: I64 = 8
+
+/// Size of the OASIS VirtIO 1.2 `virtio_net_hdr_v1` prefix in bytes.
+pub const VIRTIO_NET_HDR_LEN: I64 = 12
+
+struct NicFrameSlot {
+	len: I64
+	data: Array[U8, 1600]
+}
+
+struct NicRing {
+	slots: Array[NicFrameSlot, 8]
+	head: I64
+	count: I64
+}
+
+def NicRing {
+	fun New() -> NicRing {
+		NicRing{ slots: Array.Zero(); head: 0; count: 0 }
+	}
+
+	fun Push(var self, frame: Slice[U8]) -> Bool {
+		let n = frame.Len()
+		if n <= 0 || n > NIC_MAX_FRAME_LEN || self.count >= NIC_RING_CAP {
+			return false
+		}
+		let tail = (self.head + self.count) % NIC_RING_CAP
+		self.slots[tail].len = n
+		var i: I64 = 0
+		for i < n {
+			self.slots[tail].data[i] = frame[i]
+			i += 1
+		}
+		self.count += 1
+		true
+	}
+
+	fun Pop(var self, dst: Slice[U8]) -> I64 {
+		if self.count == 0 {
+			return 0
+		}
+		let h = self.head
+		let n = self.slots[h].len
+		if dst.Len() < n {
+			return -1
+		}
+		var i: I64 = 0
+		for i < n {
+			dst[i] = self.slots[h].data[i]
+			i += 1
+		}
+		self.head = (h + 1) % NIC_RING_CAP
+		self.count -= 1
+		n
+	}
+}
+
+/// Deterministic zero-GC loopback NIC driver implementing `net_bare.NetDevice`.
+/// Supports both self-loopback (`FlushSelfLoopback`) and peer-to-peer delivery (`TransferToPeer`).
+pub struct LoopbackNicDriver {
+	mac: Array[U8, 6]
+	mtu: I64
+	pub linkUp: Bool
+	pub autoSelfLoopback: Bool
+	rx: NicRing
+	tx: NicRing
+	pub txFrames: U64
+	pub rxFrames: U64
+	pub txBytes: U64
+	pub rxBytes: U64
+	pub droppedFrames: U64
+}
+
+def LoopbackNicDriver {
+	/// Creates a `LoopbackNicDriver` with `mac` and `mtu` (clamped to `[68, 1500]`).
+	/// When `autoSelfLoopback` is `true`, transmitted frames are immediately mirrored into RX.
+	pub fun New(mac: Array[U8, 6], mtu: I64, autoSelfLoopback: Bool) -> LoopbackNicDriver {
+		let clamped = if mtu < 68 {
+			68
+		} else if mtu > net_bare.DEFAULT_MTU {
+			net_bare.DEFAULT_MTU
+		} else {
+			mtu
+		}
+		LoopbackNicDriver{
+			mac: mac
+			mtu: clamped
+			linkUp: true
+			autoSelfLoopback: autoSelfLoopback
+			rx: NicRing.New()
+			tx: NicRing.New()
+			txFrames: 0u64
+			rxFrames: 0u64
+			txBytes: 0u64
+			rxBytes: 0u64
+			droppedFrames: 0u64
+		}
+	}
+
+	pub fun SetLinkUp(var self, up: Bool) {
+		self.linkUp = up
+	}
+
+	/// Moves all frames from `self.tx` into `self.rx`, returning frames looped back.
+	pub fun FlushSelfLoopback(var self) -> I64 {
+		var moved: I64 = 0
+		let tmp: Array[U8, 1600] = Array.Zero()
+		for self.tx.count > 0 {
+			let n = self.tx.Pop(tmp.AsSlice())
+			if n <= 0 {
+				break
+			}
+			if self.rx.Push(tmp.AsSlice()[0..n]) {
+				moved += 1
+			} else {
+				self.droppedFrames += 1u64
+			}
+		}
+		moved
+	}
+
+	/// Transfers queued TX frames bidirectionally between `self` and `peer`.
+	pub fun TransferToPeer(var self, var peer: LoopbackNicDriver) -> I64 {
+		var moved: I64 = 0
+		let tmp: Array[U8, 1600] = Array.Zero()
+		for self.tx.count > 0 {
+			let n = self.tx.Pop(tmp.AsSlice())
+			if n <= 0 {
+				break
+			}
+			if peer.rx.Push(tmp.AsSlice()[0..n]) {
+				moved += 1
+			} else {
+				peer.droppedFrames += 1u64
+			}
+		}
+		for peer.tx.count > 0 {
+			let n = peer.tx.Pop(tmp.AsSlice())
+			if n <= 0 {
+				break
+			}
+			if self.rx.Push(tmp.AsSlice()[0..n]) {
+				moved += 1
+			} else {
+				self.droppedFrames += 1u64
+			}
+		}
+		moved
+	}
+
+	/// Injects a raw Ethernet frame directly into RX.
+	pub fun InjectRx(var self, frame: Slice[U8]) -> Bool {
+		self.rx.Push(frame)
+	}
+
+	pub fun TxPending(self) -> I64 {
+		self.tx.count
+	}
+
+	pub fun RxPending(self) -> I64 {
+		self.rx.count
+	}
+}
+
+def LoopbackNicDriver: net_bare.NetDevice {
+	pub fun Mtu(self) -> I64 {
+		self.mtu
+	}
+
+	pub fun MacAddr(self) -> Array[U8, 6] {
+		self.mac
+	}
+
+	pub fun RecvFrame(var self, dst: Slice[U8]) -> I64 {
+		if !self.linkUp {
+			return 0
+		}
+		let n = self.rx.Pop(dst)
+		if n > 0 {
+			self.rxFrames += 1u64
+			self.rxBytes += n as U64
+		}
+		n
+	}
+
+	pub fun SendFrame(var self, frame: Slice[U8]) -> Bool {
+		if !self.linkUp || frame.Len() <= 0 || frame.Len() > NIC_MAX_FRAME_LEN {
+			self.droppedFrames += 1u64
+			return false
+		}
+		let ok = if self.autoSelfLoopback {
+			self.rx.Push(frame)
+		} else {
+			self.tx.Push(frame)
+		}
+		if ok {
+			self.txFrames += 1u64
+			self.txBytes += frame.Len() as U64
+		} else {
+			self.droppedFrames += 1u64
+		}
+		ok
+	}
+}
+
+/// Zero-GC VirtIO-Net MMIO v2 front-end driver implementing `net_bare.NetDevice`.
+/// Prepends/strips the 12-byte `virtio_net_hdr_v1` header on the wire-side Virtqueue frames.
+pub struct VirtioNetDriver {
+	pub mmioBase: U64
+	pub irqLine: U32
+	pub status: U32
+	mac: Array[U8, 6]
+	mtu: I64
+	rx: NicRing
+	tx: NicRing
+	pub queueNotifies: U64
+	pub irqCount: U64
+	pub txFrames: U64
+	pub rxFrames: U64
+}
+
+def VirtioNetDriver {
+	/// Initializes a VirtIO-Net driver at `mmioBase` in `DRIVER_OK` state.
+	pub fun New(mmioBase: U64, irqLine: U32, mac: Array[U8, 6], mtu: I64) -> VirtioNetDriver ! arch.OsError {
+		if mtu < 68 || mtu > net_bare.DEFAULT_MTU {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.drivers: VirtioNet MTU out of range [68, 1500]"))
+		}
+		let readyStatus = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK |
+			VIRTIO_STATUS_DRIVER_OK
+		.Ok(VirtioNetDriver{
+			mmioBase: mmioBase
+			irqLine: irqLine
+			status: readyStatus
+			mac: mac
+			mtu: mtu
+			rx: NicRing.New()
+			tx: NicRing.New()
+			queueNotifies: 0u64
+			irqCount: 0u64
+			txFrames: 0u64
+			rxFrames: 0u64
+		})
+	}
+
+	pub fun IsReady(self) -> Bool {
+		(self.status & VIRTIO_STATUS_DRIVER_OK) != 0u32
+	}
+
+	/// Injects a VirtIO-Net wire buffer (12-byte `virtio_net_hdr_v1` + Ethernet frame) into RX.
+	pub fun InjectWireRx(var self, wireBuf: Slice[U8]) -> Bool {
+		if wireBuf.Len() <= VIRTIO_NET_HDR_LEN {
+			return false
+		}
+		let payload = wireBuf[VIRTIO_NET_HDR_LEN..wireBuf.Len()]
+		let ok = self.rx.Push(payload)
+		if ok {
+			self.irqCount += 1u64
+		}
+		ok
+	}
+
+	/// Pops the next transmitted VirtIO-Net wire buffer (12-byte zeroed `virtio_net_hdr_v1` + Ethernet frame).
+	pub fun PopWireTx(var self, dst: Slice[U8]) -> I64 {
+		if self.tx.count == 0 {
+			return 0
+		}
+		if dst.Len() < VIRTIO_NET_HDR_LEN {
+			return -1
+		}
+		var i: I64 = 0
+		for i < VIRTIO_NET_HDR_LEN {
+			dst[i] = 0u8
+			i += 1
+		}
+		let n = self.tx.Pop(dst[VIRTIO_NET_HDR_LEN..dst.Len()])
+		if n <= 0 {
+			return n
+		}
+		VIRTIO_NET_HDR_LEN + n
+	}
+
+	/// Moves all queued TX frames into RX for offline VirtIO-Net loopback testing.
+	pub fun FlushSelfLoopback(var self) -> I64 {
+		var moved: I64 = 0
+		let tmp: Array[U8, 1600] = Array.Zero()
+		for self.tx.count > 0 {
+			let n = self.tx.Pop(tmp.AsSlice())
+			if n <= 0 {
+				break
+			}
+			if self.rx.Push(tmp.AsSlice()[0..n]) {
+				self.irqCount += 1u64
+				moved += 1
+			}
+		}
+		moved
+	}
+}
+
+def VirtioNetDriver: net_bare.NetDevice {
+	pub fun Mtu(self) -> I64 {
+		self.mtu
+	}
+
+	pub fun MacAddr(self) -> Array[U8, 6] {
+		self.mac
+	}
+
+	pub fun RecvFrame(var self, dst: Slice[U8]) -> I64 {
+		if !self.IsReady() {
+			return 0
+		}
+		let n = self.rx.Pop(dst)
+		if n > 0 {
+			self.rxFrames += 1u64
+		}
+		n
+	}
+
+	pub fun SendFrame(var self, frame: Slice[U8]) -> Bool {
+		if !self.IsReady() || frame.Len() <= 0 || frame.Len() > NIC_MAX_FRAME_LEN {
+			return false
+		}
+		let ok = self.tx.Push(frame)
+		if ok {
+			self.txFrames += 1u64
+			self.queueNotifies += 1u64
+		}
+		ok
+	}
+}
+
+/// Active network driver backend selected for `KernelNetDevice`.
+pub enum NetDriverKind {
+	Loopback
+	VirtioNet
+}
+
+def NetDriverKind: Eq {
+	pub fun Eq(self, other: NetDriverKind) -> Bool {
+		match self {
+			.Loopback => match other {
+				.Loopback => true
+				.VirtioNet => false
+			}
+			.VirtioNet => match other {
+				.Loopback => false
+				.VirtioNet => true
+			}
+		}
+	}
+}
+
+/// Concrete zero-GC kernel network device unifying `LoopbackNicDriver` and `VirtioNetDriver`
+/// behind `net_bare.NetDevice` with static dispatch and zero slice-escape overhead.
+pub struct KernelNetDevice {
+	pub kind: NetDriverKind
+	pub mmioBase: U64
+	pub irqLine: U32
+	pub status: U32
+	mac: Array[U8, 6]
+	mtu: I64
+	pub linkUp: Bool
+	pub autoSelfLoopback: Bool
+	rx: NicRing
+	tx: NicRing
+	pub queueNotifies: U64
+	pub irqCount: U64
+	pub txFrames: U64
+	pub rxFrames: U64
+	pub txBytes: U64
+	pub rxBytes: U64
+	pub droppedFrames: U64
+}
+
+def KernelNetDevice {
+	/// Constructs a loopback `KernelNetDevice`.
+	pub fun NewLoopback(mac: Array[U8, 6], mtu: I64, autoSelfLoopback: Bool) -> KernelNetDevice {
+		let clamped = if mtu < 68 {
+			68
+		} else if mtu > net_bare.DEFAULT_MTU {
+			net_bare.DEFAULT_MTU
+		} else {
+			mtu
+		}
+		KernelNetDevice{
+			kind: .Loopback
+			mmioBase: 0u64
+			irqLine: 0u32
+			status: 0u32
+			mac: mac
+			mtu: clamped
+			linkUp: true
+			autoSelfLoopback: autoSelfLoopback
+			rx: NicRing.New()
+			tx: NicRing.New()
+			queueNotifies: 0u64
+			irqCount: 0u64
+			txFrames: 0u64
+			rxFrames: 0u64
+			txBytes: 0u64
+			rxBytes: 0u64
+			droppedFrames: 0u64
+		}
+	}
+
+	/// Constructs a VirtIO-Net MMIO v2 `KernelNetDevice` in `DRIVER_OK` state.
+	pub fun NewVirtioNet(mmioBase: U64, irqLine: U32, mac: Array[U8, 6], mtu: I64) -> KernelNetDevice ! arch.OsError {
+		if mtu < 68 || mtu > net_bare.DEFAULT_MTU {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.drivers: VirtioNet MTU out of range [68, 1500]"))
+		}
+		let readyStatus = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK |
+			VIRTIO_STATUS_DRIVER_OK
+		.Ok(KernelNetDevice{
+			kind: .VirtioNet
+			mmioBase: mmioBase
+			irqLine: irqLine
+			status: readyStatus
+			mac: mac
+			mtu: mtu
+			linkUp: true
+			autoSelfLoopback: false
+			rx: NicRing.New()
+			tx: NicRing.New()
+			queueNotifies: 0u64
+			irqCount: 0u64
+			txFrames: 0u64
+			rxFrames: 0u64
+			txBytes: 0u64
+			rxBytes: 0u64
+			droppedFrames: 0u64
+		})
+	}
+
+	/// Pops the next transmitted VirtIO-Net wire buffer (12-byte `virtio_net_hdr_v1` + Ethernet frame).
+	pub fun PopWireTx(var self, dst: Slice[U8]) -> I64 {
+		if self.tx.count == 0 {
+			return 0
+		}
+		if dst.Len() < VIRTIO_NET_HDR_LEN {
+			return -1
+		}
+		var i: I64 = 0
+		for i < VIRTIO_NET_HDR_LEN {
+			dst[i] = 0u8
+			i += 1
+		}
+		let n = self.tx.Pop(dst[VIRTIO_NET_HDR_LEN..dst.Len()])
+		if n <= 0 {
+			return n
+		}
+		VIRTIO_NET_HDR_LEN + n
+	}
+
+	/// Injects a VirtIO-Net wire buffer (12-byte `virtio_net_hdr_v1` + Ethernet frame) into RX.
+	pub fun InjectWireRx(var self, wireBuf: Slice[U8]) -> Bool {
+		if wireBuf.Len() <= VIRTIO_NET_HDR_LEN {
+			return false
+		}
+		let ok = self.rx.Push(wireBuf[VIRTIO_NET_HDR_LEN..wireBuf.Len()])
+		if ok {
+			self.irqCount += 1u64
+		}
+		ok
+	}
+
+	/// Moves all queued TX frames into RX for offline loopback testing.
+	pub fun FlushSelfLoopback(var self) -> I64 {
+		var moved: I64 = 0
+		let tmp: Array[U8, 1600] = Array.Zero()
+		for self.tx.count > 0 {
+			let n = self.tx.Pop(tmp.AsSlice())
+			if n <= 0 {
+				break
+			}
+			if self.rx.Push(tmp.AsSlice()[0..n]) {
+				moved += 1
+				if self.kind == .VirtioNet {
+					self.irqCount += 1u64
+				}
+			} else {
+				self.droppedFrames += 1u64
+			}
+		}
+		moved
+	}
+
+	/// Transfers queued TX frames bidirectionally between `self` and `peer`.
+	pub fun TransferToPeer(var self, var peer: KernelNetDevice) -> I64 {
+		var moved: I64 = 0
+		let tmp: Array[U8, 1600] = Array.Zero()
+		for self.tx.count > 0 {
+			let n = self.tx.Pop(tmp.AsSlice())
+			if n <= 0 {
+				break
+			}
+			if peer.rx.Push(tmp.AsSlice()[0..n]) {
+				moved += 1
+			} else {
+				peer.droppedFrames += 1u64
+			}
+		}
+		for peer.tx.count > 0 {
+			let n = peer.tx.Pop(tmp.AsSlice())
+			if n <= 0 {
+				break
+			}
+			if self.rx.Push(tmp.AsSlice()[0..n]) {
+				moved += 1
+			} else {
+				self.droppedFrames += 1u64
+			}
+		}
+		moved
+	}
+}
+
+def KernelNetDevice: net_bare.NetDevice {
+	pub fun Mtu(self) -> I64 {
+		self.mtu
+	}
+
+	pub fun MacAddr(self) -> Array[U8, 6] {
+		self.mac
+	}
+
+	pub fun RecvFrame(var self, dst: Slice[U8]) -> I64 {
+		if !self.linkUp {
+			return 0
+		}
+		if self.kind == .VirtioNet && (self.status & VIRTIO_STATUS_DRIVER_OK) == 0u32 {
+			return 0
+		}
+		let n = self.rx.Pop(dst)
+		if n > 0 {
+			self.rxFrames += 1u64
+			self.rxBytes += n as U64
+		}
+		n
+	}
+
+	pub fun SendFrame(var self, frame: Slice[U8]) -> Bool {
+		if !self.linkUp || frame.Len() <= 0 || frame.Len() > NIC_MAX_FRAME_LEN {
+			self.droppedFrames += 1u64
+			return false
+		}
+		if self.kind == .VirtioNet && (self.status & VIRTIO_STATUS_DRIVER_OK) == 0u32 {
+			self.droppedFrames += 1u64
+			return false
+		}
+		let ok = if self.autoSelfLoopback {
+			self.rx.Push(frame)
+		} else {
+			self.tx.Push(frame)
+		}
+		if ok {
+			self.txFrames += 1u64
+			self.txBytes += frame.Len() as U64
+			if self.kind == .VirtioNet {
+				self.queueNotifies += 1u64
+			}
+		} else {
+			self.droppedFrames += 1u64
+		}
+		ok
+	}
+}

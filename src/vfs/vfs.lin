@@ -1,0 +1,458 @@
+//! Zero-GC VFS router mounting `fs_bare.FsBare` as rootfs (`/`) alongside virtual
+//! `/dev/console`, `/dev/null`, `/proc/uptime`, and `/proc/meminfo` endpoints (Layer 3).
+@file:NoGC
+
+import fs_bare
+import lin_os.arch
+import lin_os.drivers
+import lin_os.mm
+
+/// Kernel telemetry snapshot supplied to `/proc/*` virtual file readers.
+pub struct VfsSnapshot {
+	pub uptimeTicks: U64
+	pub tickFreqHz: U64
+	pub totalMemBytes: U64
+	pub freeMemBytes: U64
+	pub mappedPages: I64
+	pub guardPages: I64
+	pub slabUsedBytes: I64
+	pub activeTasks: I32
+	pub fsGeneration: U64
+	pub fsFreeBlocks: I64
+}
+
+/// Unified stat metadata returned by `VfsRouter.Stat`.
+pub struct VfsStat {
+	pub isVirtual: Bool
+	pub isDir: Bool
+	pub size: U32
+	pub inodeId: U32
+	pub generation: U64
+}
+
+fun MapFsError(err: fs_bare.FsError) -> arch.OsError {
+	match err.kind {
+		.NotFound => arch.NewOsError(.NotFound, err.message)
+		.AlreadyExists => arch.NewOsError(.AlreadyExists, err.message)
+		.InvalidInput => arch.NewOsError(.InvalidInput, err.message)
+		.OutOfRange => arch.NewOsError(.OutOfRange, err.message)
+		.NoSpace => arch.NewOsError(.OutOfMemory, err.message)
+		_ => arch.NewOsError(.FsError, err.message)
+	}
+}
+
+fun ClassifyPath(path: NormalizedPath) -> VfsTargetKind {
+	if path.Equals(b"/dev/console") {
+		return .DevConsole
+	}
+	if path.Equals(b"/dev/null") {
+		return .DevNull
+	}
+	if path.Equals(b"/proc/uptime") {
+		return .ProcUptime
+	}
+	if path.Equals(b"/proc/meminfo") {
+		return .ProcMeminfo
+	}
+	.RootFs
+}
+
+fun IsVirtualDir(path: NormalizedPath) -> Bool {
+	path.Equals(b"/dev") || path.Equals(b"/proc")
+}
+
+fun FormatProcUptime(snap: VfsSnapshot, dst: Slice[U8]) -> I64 {
+	let freq = if snap.tickFreqHz == 0u64 {
+		1000u64
+	} else {
+		snap.tickFreqHz
+	}
+	let uptimeMs = snap.uptimeTicks * 1000u64 / freq
+	var pos: I64 = 0
+	pos = arch.AppendBytes(dst, pos, b"uptime_ticks=")
+	pos = arch.AppendU64Dec(dst, pos, snap.uptimeTicks)
+	pos = arch.AppendBytes(dst, pos, b" freq_hz=")
+	pos = arch.AppendU64Dec(dst, pos, freq)
+	pos = arch.AppendBytes(dst, pos, b" uptime_ms=")
+	pos = arch.AppendU64Dec(dst, pos, uptimeMs)
+	pos = arch.AppendByte(dst, pos, b'\n')
+	pos
+}
+
+fun FormatProcMeminfo(snap: VfsSnapshot, dst: Slice[U8]) -> I64 {
+	var pos: I64 = 0
+	pos = arch.AppendBytes(dst, pos, b"MemTotal: ")
+	pos = arch.AppendU64Dec(dst, pos, snap.totalMemBytes)
+	pos = arch.AppendBytes(dst, pos, b" B\nMemFree: ")
+	pos = arch.AppendU64Dec(dst, pos, snap.freeMemBytes)
+	pos = arch.AppendBytes(dst, pos, b" B\nPageSize: ")
+	pos = arch.AppendU64Dec(dst, pos, mm.PAGE_SIZE)
+	pos = arch.AppendBytes(dst, pos, b" B\nMappedPages: ")
+	pos = arch.AppendI64Dec(dst, pos, snap.mappedPages)
+	pos = arch.AppendBytes(dst, pos, b"\nGuardPages: ")
+	pos = arch.AppendI64Dec(dst, pos, snap.guardPages)
+	pos = arch.AppendBytes(dst, pos, b"\nSlabUsed: ")
+	pos = arch.AppendI64Dec(dst, pos, snap.slabUsedBytes)
+	pos = arch.AppendBytes(dst, pos, b" B\n")
+	pos
+}
+
+fun MakeVirtualDirEntry(name: Slice[U8], inodeId: U32, kind: fs_bare.InodeKind) -> fs_bare.DirEntryInfo {
+	var ent = fs_bare.DirEntryInfo.Empty()
+	ent.inodeId = inodeId
+	ent.kind = kind
+	let n = if name.Len() > fs_bare.MAX_NAME_LEN {
+		fs_bare.MAX_NAME_LEN
+	} else {
+		name.Len()
+	}
+	ent.nameLen = n as U8
+	var i: I64 = 0
+	for i < n {
+		ent.name[i] = name[i]
+		i += 1
+	}
+	ent
+}
+
+/// Zero-GC Virtual Filesystem router directly mounting `fs_bare.FsBare` at `/` and providing
+/// virtual `/dev/*` and `/proc/*` namespaces with capability-checked FDs.
+pub struct VfsRouter {
+	rootfs: fs_bare.FsBare
+	fds: FdTable
+	pub openOps: U64
+	pub readOps: U64
+	pub writeOps: U64
+}
+
+def VfsRouter {
+	/// Formats `dev` with `fs_bare.FsBare.Format` and mounts it as rootfs (`/`).
+	pub fun MountFormatted(var dev: drivers.KernelBlockDevice) -> VfsRouter ! arch.OsError {
+		let fs = match fs_bare.FsBare.Format(var dev) {
+			.Ok(f) => f
+			.Err(e) => return .Err(MapFsError(e))
+		}
+		.Ok(VfsRouter{
+			rootfs: fs
+			fds: FdTable.New()
+			openOps: 0u64
+			readOps: 0u64
+			writeOps: 0u64
+		})
+	}
+
+	/// Mounts an existing formatted `fs_bare.FsBare` volume from `dev` as rootfs (`/`).
+	pub fun MountExisting(dev: drivers.KernelBlockDevice) -> VfsRouter ! arch.OsError {
+		let fs = match fs_bare.FsBare.Mount(dev) {
+			.Ok(f) => f
+			.Err(e) => return .Err(MapFsError(e))
+		}
+		.Ok(VfsRouter{
+			rootfs: fs
+			fds: FdTable.New()
+			openOps: 0u64
+			readOps: 0u64
+			writeOps: 0u64
+		})
+	}
+
+	/// Opens `rawPath` with POSIX-style `flags`, enforcing path normalization and capability checks.
+	pub fun Open(
+		var self,
+		var dev: drivers.KernelBlockDevice,
+		rawPath: Slice[U8],
+		flags: U32,
+		ownerTaskId: I32,
+	) -> I32 ! arch.OsError {
+		let norm = try NormalizePath(rawPath)
+		var caps = try FdCaps.FromOpenFlags(flags)
+		if IsVirtualDir(norm) {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.vfs: cannot open virtual directory as file"))
+		}
+		let target = ClassifyPath(norm)
+		let appendMode = (flags & O_APPEND) != 0u32
+		let normSlice = norm.buf.AsSlice()[0..norm.len]
+
+		match target {
+			.DevConsole => {
+				caps.canSeek = false
+			}
+			.DevNull => {
+				caps.canSeek = false
+			}
+			.ProcUptime | .ProcMeminfo => {
+				if caps.canWrite || (flags & (O_CREAT | O_TRUNC)) != 0u32 {
+					return .Err(arch.NewOsError(.PermissionDenied, "lin-os.vfs: /proc virtual file is read-only"))
+				}
+			}
+			.RootFs => {
+				match self.rootfs.Stat(normSlice) {
+					.Ok(st) => {
+						if st.kind == .Dir {
+							return .Err(arch.NewOsError(.InvalidInput, "lin-os.vfs: cannot open directory for file I/O"))
+						}
+						if (flags & O_TRUNC) != 0u32 {
+							if !caps.canWrite {
+								return .Err(arch.NewOsError(.PermissionDenied, "lin-os.vfs: O_TRUNC requires write permission"))
+							}
+							match self.rootfs.Truncate(var dev, normSlice, 0) {
+								.Ok(_) => {}
+								.Err(e) => return .Err(MapFsError(e))
+							}
+						}
+					}
+					.Err(e) => {
+						if e.kind == .NotFound && (flags & O_CREAT) != 0u32 {
+							if !caps.canWrite {
+								return .Err(arch.NewOsError(.PermissionDenied, "lin-os.vfs: O_CREAT requires write permission"))
+							}
+							match self.rootfs.CreateFile(var dev, normSlice) {
+								.Ok(_) => {}
+								.Err(ce) => return .Err(MapFsError(ce))
+							}
+						} else {
+							return .Err(MapFsError(e))
+						}
+					}
+				}
+			}
+		}
+
+		let fd = try self.fds.Alloc(target, norm, caps, appendMode, ownerTaskId)
+		self.openOps += 1u64
+		.Ok(fd)
+	}
+
+	/// Reads up to `dst.Len()` bytes from open descriptor `fd`.
+	pub fun Read(
+		var self,
+		dev: drivers.KernelBlockDevice,
+		var console: drivers.UartConsole,
+		snap: VfsSnapshot,
+		fd: I32,
+		dst: Slice[U8],
+	) -> I64 ! arch.OsError {
+		if !self.fds.IsOpen(fd) {
+			return .Err(arch.NewOsError(.BadFd, "lin-os.vfs: read on invalid file descriptor"))
+		}
+		let idx = fd as I64
+		if !self.fds.entries[idx].caps.canRead {
+			return .Err(arch.NewOsError(.PermissionDenied, "lin-os.vfs: fd lacks read capability"))
+		}
+		self.readOps += 1u64
+		let target = self.fds.entries[idx].target
+		match target {
+			.DevConsole => {
+				return .Ok(console.ReadRxBytes(dst))
+			}
+			.DevNull => {
+				return .Ok(0)
+			}
+			.ProcUptime => {
+				let tmp: Array[U8, 256] = Array.Zero()
+				let total = FormatProcUptime(snap, tmp.AsSlice())
+				let off = self.fds.entries[idx].offset
+				if off >= total || dst.Len() == 0 {
+					return .Ok(0)
+				}
+				let avail = total - off
+				let n = if dst.Len() < avail { dst.Len() } else { avail }
+				try arch.CopyBytes(dst, 0, tmp.AsSlice(), off, n)
+				self.fds.entries[idx].offset = off + n
+				return .Ok(n)
+			}
+			.ProcMeminfo => {
+				let tmp: Array[U8, 256] = Array.Zero()
+				let total = FormatProcMeminfo(snap, tmp.AsSlice())
+				let off = self.fds.entries[idx].offset
+				if off >= total || dst.Len() == 0 {
+					return .Ok(0)
+				}
+				let avail = total - off
+				let n = if dst.Len() < avail { dst.Len() } else { avail }
+				try arch.CopyBytes(dst, 0, tmp.AsSlice(), off, n)
+				self.fds.entries[idx].offset = off + n
+				return .Ok(n)
+			}
+			.RootFs => {
+				let off = self.fds.entries[idx].offset
+				let p = self.fds.entries[idx].path
+				let n = match self.rootfs.ReadFile(dev, p.buf.AsSlice()[0..p.len], off, dst) {
+					.Ok(r) => r
+					.Err(e) => return .Err(MapFsError(e))
+				}
+				self.fds.entries[idx].offset = off + n
+				return .Ok(n)
+			}
+		}
+	}
+
+	/// Writes `data` to open descriptor `fd`.
+	pub fun Write(
+		var self,
+		var dev: drivers.KernelBlockDevice,
+		var console: drivers.UartConsole,
+		fd: I32,
+		data: Slice[U8],
+	) -> I64 ! arch.OsError {
+		if !self.fds.IsOpen(fd) {
+			return .Err(arch.NewOsError(.BadFd, "lin-os.vfs: write on invalid file descriptor"))
+		}
+		let idx = fd as I64
+		if !self.fds.entries[idx].caps.canWrite {
+			return .Err(arch.NewOsError(.PermissionDenied, "lin-os.vfs: fd lacks write capability"))
+		}
+		self.writeOps += 1u64
+		let target = self.fds.entries[idx].target
+		match target {
+			.DevConsole => {
+				return .Ok(console.WriteBytes(data))
+			}
+			.DevNull => {
+				return .Ok(data.Len())
+			}
+			.ProcUptime | .ProcMeminfo => {
+				return .Err(arch.NewOsError(.PermissionDenied, "lin-os.vfs: cannot write to /proc"))
+			}
+			.RootFs => {
+				let p = self.fds.entries[idx].path
+				let pSlice = p.buf.AsSlice()[0..p.len]
+				var off = self.fds.entries[idx].offset
+				if self.fds.entries[idx].appendMode {
+					match self.rootfs.Stat(pSlice) {
+						.Ok(st) => off = st.size as I64
+						.Err(e) => return .Err(MapFsError(e))
+					}
+				}
+				let n = match self.rootfs.WriteFile(var dev, pSlice, off, data) {
+					.Ok(w) => w
+					.Err(e) => return .Err(MapFsError(e))
+				}
+				self.fds.entries[idx].offset = off + n
+				return .Ok(n)
+			}
+		}
+	}
+
+	/// Closes an open user file descriptor.
+	pub fun Close(var self, fd: I32) -> Unit ! arch.OsError {
+		self.fds.Close(fd)
+	}
+
+	/// Creates a directory inside the mounted `fs-bare` rootfs.
+	pub fun Mkdir(var self, var dev: drivers.KernelBlockDevice, rawPath: Slice[U8]) -> Unit ! arch.OsError {
+		let norm = try NormalizePath(rawPath)
+		if IsVirtualDir(norm) || ClassifyPath(norm) != .RootFs {
+			return .Err(arch.NewOsError(.AlreadyExists, "lin-os.vfs: cannot mkdir over virtual mountpoint"))
+		}
+		match self.rootfs.Mkdir(var dev, norm.buf.AsSlice()[0..norm.len]) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapFsError(e))
+		}
+	}
+
+	/// Removes a file or empty directory from the mounted `fs-bare` rootfs.
+	pub fun Unlink(var self, var dev: drivers.KernelBlockDevice, rawPath: Slice[U8]) -> Unit ! arch.OsError {
+		let norm = try NormalizePath(rawPath)
+		if IsVirtualDir(norm) || ClassifyPath(norm) != .RootFs {
+			return .Err(arch.NewOsError(.PermissionDenied, "lin-os.vfs: cannot unlink virtual node"))
+		}
+		match self.rootfs.Unlink(var dev, norm.buf.AsSlice()[0..norm.len]) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapFsError(e))
+		}
+	}
+
+	/// Returns unified stat metadata for both virtual nodes and `fs-bare` rootfs entries.
+	pub fun Stat(self, rawPath: Slice[U8]) -> VfsStat ! arch.OsError {
+		let norm = try NormalizePath(rawPath)
+		if IsVirtualDir(norm) {
+			return .Ok(VfsStat{
+				isVirtual: true
+				isDir: true
+				size: 0u32
+				inodeId: 0u32
+				generation: 0u64
+			})
+		}
+		let target = ClassifyPath(norm)
+		if target != .RootFs {
+			return .Ok(VfsStat{
+				isVirtual: true
+				isDir: false
+				size: 0u32
+				inodeId: 0u32
+				generation: 0u64
+			})
+		}
+		match self.rootfs.Stat(norm.buf.AsSlice()[0..norm.len]) {
+			.Ok(st) => .Ok(VfsStat{
+				isVirtual: false
+				isDir: st.kind == .Dir
+				size: st.size
+				inodeId: st.inodeId
+				generation: st.generation
+			})
+			.Err(e) => .Err(MapFsError(e))
+		}
+	}
+
+	/// Lists directory entries at `rawPath`, including virtual `/dev` and `/proc` namespaces.
+	pub fun ListDir(self, rawPath: Slice[U8], dst: Slice[fs_bare.DirEntryInfo]) -> I64 ! arch.OsError {
+		let norm = try NormalizePath(rawPath)
+		if norm.Equals(b"/dev") {
+			var n: I64 = 0
+			if n < dst.Len() {
+				dst[n] = MakeVirtualDirEntry(b"console", 0xF001u32, .File)
+				n += 1
+			}
+			if n < dst.Len() {
+				dst[n] = MakeVirtualDirEntry(b"null", 0xF002u32, .File)
+				n += 1
+			}
+			return .Ok(n)
+		}
+		if norm.Equals(b"/proc") {
+			var n: I64 = 0
+			if n < dst.Len() {
+				dst[n] = MakeVirtualDirEntry(b"uptime", 0xF101u32, .File)
+				n += 1
+			}
+			if n < dst.Len() {
+				dst[n] = MakeVirtualDirEntry(b"meminfo", 0xF102u32, .File)
+				n += 1
+			}
+			return .Ok(n)
+		}
+		var written = match self.rootfs.ListDir(norm.buf.AsSlice()[0..norm.len], dst) {
+			.Ok(c) => c
+			.Err(e) => return .Err(MapFsError(e))
+		}
+		if norm.Equals(b"/") {
+			if written < dst.Len() {
+				dst[written] = MakeVirtualDirEntry(b"dev", 0xF000u32, .Dir)
+				written += 1
+			}
+			if written < dst.Len() {
+				dst[written] = MakeVirtualDirEntry(b"proc", 0xF100u32, .Dir)
+				written += 1
+			}
+		}
+		.Ok(written)
+	}
+
+	/// Returns the currently committed `fs-bare` transaction generation.
+	pub fun FsGeneration(self) -> U64 {
+		self.rootfs.Generation()
+	}
+
+	/// Returns the number of free 4 KiB blocks in the mounted `fs-bare` rootfs.
+	pub fun FsFreeBlocks(self) -> I64 {
+		self.rootfs.FreeBlockCount()
+	}
+
+	/// Returns the number of currently open file descriptors.
+	pub fun OpenFdCount(self) -> I64 {
+		self.fds.OpenCount()
+	}
+}

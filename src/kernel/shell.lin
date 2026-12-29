@@ -1,0 +1,128 @@
+//! Zero-GC interactive kernel shell command parser (Layer 4).
+@file:NoGC
+
+import lin_os.arch
+
+/// Parsed command opcode recognized by the `lin-os` interactive shell.
+pub enum ShellCmdKind {
+	Empty
+	Uname
+	Mem
+	Ls
+	Cat
+	Write
+	Netstat
+	Ps
+	Halt
+	Help
+	Unknown
+}
+
+def ShellCmdKind: Eq {
+	pub fun Code(self) -> U8 {
+		match self {
+			.Empty => 0u8
+			.Uname => 1u8
+			.Mem => 2u8
+			.Ls => 3u8
+			.Cat => 4u8
+			.Write => 5u8
+			.Netstat => 6u8
+			.Ps => 7u8
+			.Halt => 8u8
+			.Help => 9u8
+			.Unknown => 10u8
+		}
+	}
+
+	pub fun Eq(self, other: ShellCmdKind) -> Bool {
+		self.Code() == other.Code()
+	}
+}
+
+/// Zero-copy slice offsets describing a parsed interactive shell command line.
+pub struct ParsedShellCmd {
+	pub kind: ShellCmdKind
+	pub arg1Start: I64
+	pub arg1End: I64
+	pub arg2Start: I64
+	pub arg2End: I64
+}
+
+fun IsSpace(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+/// Parses a raw command line into opcode and argument spans with zero heap allocation.
+pub fun ParseShellLine(line: Slice[U8]) -> ParsedShellCmd {
+	let n = line.Len()
+	var i: I64 = 0
+	for i < n && IsSpace(line[i]) {
+		i += 1
+	}
+	if i >= n {
+		return ParsedShellCmd{
+			kind: .Empty
+			arg1Start: 0
+			arg1End: 0
+			arg2Start: 0
+			arg2End: 0
+		}
+	}
+	let cmdStart = i
+	for i < n && !IsSpace(line[i]) {
+		i += 1
+	}
+	let cmd = line[cmdStart..i]
+
+	// Trim trailing whitespace from remainder.
+	var endPos = n
+	for endPos > i && IsSpace(line[endPos - 1]) {
+		endPos -= 1
+	}
+
+	// Skip whitespace before arg1.
+	for i < endPos && IsSpace(line[i]) {
+		i += 1
+	}
+	let a1Start = i
+	for i < endPos && !IsSpace(line[i]) {
+		i += 1
+	}
+	let a1End = i
+
+	// Skip whitespace before arg2 (rest of line).
+	for i < endPos && IsSpace(line[i]) {
+		i += 1
+	}
+	let a2Start = i
+	let a2End = endPos
+
+	var kind = ShellCmdKind.Unknown
+	if arch.BytesEq(cmd, b"uname") {
+		kind = .Uname
+	} else if arch.BytesEq(cmd, b"mem") {
+		kind = .Mem
+	} else if arch.BytesEq(cmd, b"ls") {
+		kind = .Ls
+	} else if arch.BytesEq(cmd, b"cat") {
+		kind = .Cat
+	} else if arch.BytesEq(cmd, b"write") {
+		kind = .Write
+	} else if arch.BytesEq(cmd, b"netstat") {
+		kind = .Netstat
+	} else if arch.BytesEq(cmd, b"ps") {
+		kind = .Ps
+	} else if arch.BytesEq(cmd, b"halt") {
+		kind = .Halt
+	} else if arch.BytesEq(cmd, b"help") {
+		kind = .Help
+	}
+	ParsedShellCmd{
+		kind: kind
+		arg1Start: a1Start
+		arg1End: a1End
+		arg2Start: a2Start
+		arg2End: a2End
+	}
+}

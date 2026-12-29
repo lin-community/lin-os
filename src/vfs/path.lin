@@ -1,0 +1,105 @@
+//! Zero-GC VFS path normalization with strict traversal (`..`) and bad-character rejection (Layer 3).
+@file:NoGC
+
+import lin_os.arch
+
+/// Maximum normalized VFS path length in bytes.
+pub const MAX_PATH_LEN: I64 = 128
+
+/// Fixed-capacity normalized absolute VFS path (always begins with `/`, no trailing `/` unless root).
+pub struct NormalizedPath {
+	pub len: I64
+	pub buf: Array[U8, 128]
+}
+
+def NormalizedPath {
+	pub fun Root() -> NormalizedPath {
+		var p = NormalizedPath{ len: 1; buf: Array.Zero() }
+		p.buf[0] = b'/'
+		p
+	}
+
+	pub fun Equals(self, other: Slice[U8]) -> Bool {
+		if self.len != other.Len() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			if self.buf[i] != other[i] {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+
+	pub fun StartsWith(self, prefix: Slice[U8]) -> Bool {
+		if self.len < prefix.Len() {
+			return false
+		}
+		var i: I64 = 0
+		for i < prefix.Len() {
+			if self.buf[i] != prefix[i] {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+/// Normalizes an absolute VFS path, collapsing redundant slashes and `.` segments while
+/// strictly rejecting relative paths, `..` traversal components, backslashes, NUL/control bytes,
+/// and paths exceeding `MAX_PATH_LEN`.
+pub fun NormalizePath(raw: Slice[U8]) -> NormalizedPath ! arch.OsError {
+	let n = raw.Len()
+	if n == 0 {
+		return .Err(arch.NewOsError(.InvalidInput, "lin-os.vfs: empty path"))
+	}
+	if raw[0] != b'/' {
+		return .Err(arch.NewOsError(.PathTraversal, "lin-os.vfs: relative paths are forbidden"))
+	}
+	var out = NormalizedPath{ len: 0; buf: Array.Zero() }
+	var i: I64 = 0
+	for i < n {
+		// Skip consecutive slashes.
+		for i < n && raw[i] == b'/' {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		let segStart = i
+		for i < n && raw[i] != b'/' {
+			let b = raw[i]
+			if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 || b == b'\\' {
+				return .Err(arch.NewOsError(.PathTraversal, "lin-os.vfs: illegal control or backslash byte in path"))
+			}
+			i += 1
+		}
+		let segLen = i - segStart
+		if segLen == 1 && raw[segStart] == b'.' {
+			// Skip harmless single-dot component.
+			continue
+		}
+		if segLen == 2 && raw[segStart] == b'.' && raw[segStart + 1] == b'.' {
+			return .Err(arch.NewOsError(.PathTraversal, "lin-os.vfs: '..' path traversal is forbidden"))
+		}
+		if out.len + 1 + segLen > MAX_PATH_LEN {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.vfs: normalized path exceeds 128 bytes"))
+		}
+		out.buf[out.len] = b'/'
+		out.len += 1
+		var k: I64 = 0
+		for k < segLen {
+			out.buf[out.len] = raw[segStart + k]
+			out.len += 1
+			k += 1
+		}
+	}
+	if out.len == 0 {
+		out.buf[0] = b'/'
+		out.len = 1
+	}
+	.Ok(out)
+}

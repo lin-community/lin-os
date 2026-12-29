@@ -1,0 +1,138 @@
+//! Zero-GC UART serial console ring driver (16550A / PL011 / NS16550 abstraction, Layer 2).
+@file:NoGC
+
+import lin_os.arch
+
+/// Fixed capacity of the UART TX and RX ring buffers in bytes.
+pub const UART_RING_CAP: I64 = 2048
+
+/// Deterministic zero-GC UART serial console driver with separate TX and RX byte rings.
+pub struct UartConsole {
+	pub desc: arch.SerialDesc
+	txBuf: Array[U8, 2048]
+	txHead: I64
+	txLen: I64
+	rxBuf: Array[U8, 2048]
+	rxHead: I64
+	rxLen: I64
+	pub txTotalBytes: U64
+	pub rxTotalBytes: U64
+	pub txDroppedBytes: U64
+	pub rxDroppedBytes: U64
+}
+
+def UartConsole {
+	/// Initializes a `UartConsole` bound to `desc`.
+	pub fun New(desc: arch.SerialDesc) -> UartConsole {
+		UartConsole{
+			desc: desc
+			txBuf: Array.Zero()
+			txHead: 0
+			txLen: 0
+			rxBuf: Array.Zero()
+			rxHead: 0
+			rxLen: 0
+			txTotalBytes: 0u64
+			rxTotalBytes: 0u64
+			txDroppedBytes: 0u64
+			rxDroppedBytes: 0u64
+		}
+	}
+
+	/// Writes a single byte to the UART TX ring (evicting oldest byte if full so logging never blocks).
+	pub fun WriteByte(var self, b: U8) {
+		if self.txLen == UART_RING_CAP {
+			self.txHead = (self.txHead + 1) % UART_RING_CAP
+			self.txLen -= 1
+			self.txDroppedBytes += 1u64
+		}
+		let tail = (self.txHead + self.txLen) % UART_RING_CAP
+		self.txBuf[tail] = b
+		self.txLen += 1
+		self.txTotalBytes += 1u64
+	}
+
+	/// Writes `data` to the UART TX ring and returns bytes written.
+	pub fun WriteBytes(var self, data: Slice[U8]) -> I64 {
+		let n = data.Len()
+		var i: I64 = 0
+		for i < n {
+			self.WriteByte(data[i])
+			i += 1
+		}
+		n
+	}
+
+	/// Writes `line` followed by `\n` to the UART TX ring.
+	pub fun WriteLine(var self, line: Slice[U8]) -> I64 {
+		let n = self.WriteBytes(line)
+		self.WriteByte(b'\n')
+		n + 1
+	}
+
+	/// Injects incoming host/serial bytes into the UART RX ring, returning bytes accepted.
+	pub fun PushRxBytes(var self, data: Slice[U8]) -> I64 {
+		var pushed: I64 = 0
+		var i: I64 = 0
+		for i < data.Len() {
+			if self.rxLen >= UART_RING_CAP {
+				self.rxDroppedBytes += (data.Len() - i) as U64
+				break
+			}
+			let tail = (self.rxHead + self.rxLen) % UART_RING_CAP
+			self.rxBuf[tail] = data[i]
+			self.rxLen += 1
+			self.rxTotalBytes += 1u64
+			pushed += 1
+			i += 1
+		}
+		pushed
+	}
+
+	/// Reads up to `dst.Len()` bytes from the UART RX ring.
+	pub fun ReadRxBytes(var self, dst: Slice[U8]) -> I64 {
+		let n = if dst.Len() < self.rxLen {
+			dst.Len()
+		} else {
+			self.rxLen
+		}
+		var i: I64 = 0
+		for i < n {
+			dst[i] = self.rxBuf[self.rxHead]
+			self.rxHead = (self.rxHead + 1) % UART_RING_CAP
+			self.rxLen -= 1
+			i += 1
+		}
+		n
+	}
+
+	/// Drains up to `dst.Len()` bytes from the UART TX ring into `dst`.
+	pub fun DrainTx(var self, dst: Slice[U8]) -> I64 {
+		let n = if dst.Len() < self.txLen {
+			dst.Len()
+		} else {
+			self.txLen
+		}
+		var i: I64 = 0
+		for i < n {
+			dst[i] = self.txBuf[self.txHead]
+			self.txHead = (self.txHead + 1) % UART_RING_CAP
+			self.txLen -= 1
+			i += 1
+		}
+		n
+	}
+
+	pub fun TxPending(self) -> I64 {
+		self.txLen
+	}
+
+	pub fun RxPending(self) -> I64 {
+		self.rxLen
+	}
+
+	pub fun ClearTx(var self) {
+		self.txHead = 0
+		self.txLen = 0
+	}
+}

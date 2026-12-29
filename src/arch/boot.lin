@@ -1,0 +1,380 @@
+//! Architecture boot information descriptors (`BootInfo`, memory map, framebuffer, serial UART)
+//! for UEFI, x86_64, AArch64, and RISC-V freestanding targets (`@file:NoGC`).
+@file:NoGC
+
+/// Magic header identifying a validated `lin-os` boot information block (`"LINOSBOT"`).
+pub const BOOT_INFO_MAGIC: U64 = 0x4C494E4F_53424F54u64
+
+/// Maximum physical memory map entries captured from firmware (UEFI / DTB / Multiboot2).
+pub const MAX_BOOT_MEM_REGIONS: I64 = 16
+
+/// Maximum kernel command-line length in bytes.
+pub const MAX_CMDLINE_LEN: I64 = 128
+
+/// Target CPU instruction set architecture.
+pub enum ArchKind {
+	X86_64
+	Aarch64
+	Riscv64
+}
+
+def ArchKind: Eq, ToString {
+	pub fun Code(self) -> U8 {
+		match self {
+			.X86_64 => 0u8
+			.Aarch64 => 1u8
+			.Riscv64 => 2u8
+		}
+	}
+
+	pub fun Eq(self, other: ArchKind) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.X86_64 => "x86_64"
+			.Aarch64 => "aarch64"
+			.Riscv64 => "riscv64"
+		}
+	}
+
+	/// Returns the number of virtual page-table walk levels (`4` for x86_64/AArch64, `3` for RISC-V Sv39).
+	pub fun PageTableLevels(self) -> I64 {
+		match self {
+			.Riscv64 => 3
+			_ => 4
+		}
+	}
+}
+
+/// Firmware / bootloader handoff protocol.
+pub enum BootProtocol {
+	Uefi
+	Multiboot2
+	DeviceTree
+	DirectBoot
+}
+
+def BootProtocol: Eq, ToString {
+	pub fun Code(self) -> U8 {
+		match self {
+			.Uefi => 0u8
+			.Multiboot2 => 1u8
+			.DeviceTree => 2u8
+			.DirectBoot => 3u8
+		}
+	}
+
+	pub fun Eq(self, other: BootProtocol) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Uefi => "uefi"
+			.Multiboot2 => "multiboot2"
+			.DeviceTree => "device-tree"
+			.DirectBoot => "direct-boot"
+		}
+	}
+}
+
+/// Classification of a firmware-reported physical memory region.
+pub enum MemoryRegionKind {
+	Usable
+	Reserved
+	KernelImage
+	BootloaderReclaimable
+	Mmio
+	Framebuffer
+	Acpi
+}
+
+def MemoryRegionKind: Eq {
+	pub fun Code(self) -> U8 {
+		match self {
+			.Usable => 0u8
+			.Reserved => 1u8
+			.KernelImage => 2u8
+			.BootloaderReclaimable => 3u8
+			.Mmio => 4u8
+			.Framebuffer => 5u8
+			.Acpi => 6u8
+		}
+	}
+
+	pub fun Eq(self, other: MemoryRegionKind) -> Bool {
+		self.Code() == other.Code()
+	}
+}
+
+/// Single entry in the firmware physical memory map.
+pub struct MemoryMapEntry {
+	pub baseAddr: U64
+	pub length: U64
+	pub kind: MemoryRegionKind
+}
+
+def MemoryMapEntry {
+	pub fun Empty() -> MemoryMapEntry {
+		MemoryMapEntry{ baseAddr: 0u64; length: 0u64; kind: .Reserved }
+	}
+
+	pub fun New(baseAddr: U64, length: U64, kind: MemoryRegionKind) -> MemoryMapEntry {
+		MemoryMapEntry{ baseAddr: baseAddr; length: length; kind: kind }
+	}
+}
+
+/// Linear graphics framebuffer descriptor provided by UEFI GOP or platform firmware.
+pub struct FramebufferInfo {
+	pub present: Bool
+	pub physAddr: U64
+	pub width: U32
+	pub height: U32
+	pub stride: U32
+	pub bitsPerPixel: U8
+}
+
+def FramebufferInfo {
+	pub fun None() -> FramebufferInfo {
+		FramebufferInfo{
+			present: false
+			physAddr: 0u64
+			width: 0u32
+			height: 0u32
+			stride: 0u32
+			bitsPerPixel: 0u8
+		}
+	}
+
+	pub fun LinearRgb(physAddr: U64, width: U32, height: U32, stride: U32, bpp: U8) -> FramebufferInfo {
+		FramebufferInfo{
+			present: true
+			physAddr: physAddr
+			width: width
+			height: height
+			stride: stride
+			bitsPerPixel: bpp
+		}
+	}
+}
+
+/// Platform UART serial console hardware descriptor (16550A / PL011 / NS16550 MMIO).
+pub struct SerialDesc {
+	pub present: Bool
+	pub baseAddr: U64
+	pub baudRate: U32
+	pub irqLine: U32
+	pub isMmio: Bool
+}
+
+def SerialDesc {
+	pub fun DefaultForArch(arch: ArchKind) -> SerialDesc {
+		match arch {
+			.X86_64 => SerialDesc{
+				present: true
+				baseAddr: 0x03F8u64
+				baudRate: 115200u32
+				irqLine: 4u32
+				isMmio: false
+			}
+			.Aarch64 => SerialDesc{
+				present: true
+				baseAddr: 0x0900_0000u64
+				baudRate: 115200u32
+				irqLine: 33u32
+				isMmio: true
+			}
+			.Riscv64 => SerialDesc{
+				present: true
+				baseAddr: 0x1000_0000u64
+				baudRate: 115200u32
+				irqLine: 10u32
+				isMmio: true
+			}
+		}
+	}
+}
+
+/// Firmware handoff descriptor passed into `LinKernel.Boot`.
+pub struct BootInfo {
+	pub magic: U64
+	pub arch: ArchKind
+	pub protocol: BootProtocol
+	pub kernelPhysBase: U64
+	pub kernelVirtBase: U64
+	pub kernelSize: U64
+	pub hhdmOffset: U64
+	pub memRegionCount: I64
+	pub memRegions: Array[MemoryMapEntry, 16]
+	pub framebuffer: FramebufferInfo
+	pub serial: SerialDesc
+	pub cmdlineLen: I64
+	pub cmdline: Array[U8, 128]
+	pub acpiRsdpAddr: U64
+	pub dtbAddr: U64
+}
+
+def BootInfo {
+	/// Builds a deterministic UEFI/DTB boot descriptor for `arch` with `ramBytes` of physical RAM
+	/// starting at `ramBase` (reserving the first 64 KiB for kernel image metadata).
+	pub fun Default(arch: ArchKind, ramBase: U64, ramBytes: U64) -> BootInfo {
+		let proto = match arch {
+			.X86_64 => BootProtocol.Uefi
+			.Aarch64 => BootProtocol.Uefi
+			.Riscv64 => BootProtocol.DeviceTree
+		}
+		let hhdm = match arch {
+			.Riscv64 => 0xFFFF_FFC0_0000_0000u64
+			_ => 0xFFFF_8000_0000_0000u64
+		}
+		let kVirt = match arch {
+			.Riscv64 => 0xFFFF_FFFF_8000_0000u64
+			_ => 0xFFFF_FFFF_8000_0000u64
+		}
+		let kSize = if ramBytes >= 65536u64 {
+			32768u64
+		} else {
+			4096u64
+		}
+		var regions: Array[MemoryMapEntry, 16] = Array.Zero()
+		var count: I64 = 0
+		if ramBytes > kSize {
+			regions[0] = MemoryMapEntry.New(ramBase, kSize, .KernelImage)
+			regions[1] = MemoryMapEntry.New(ramBase + kSize, ramBytes - kSize, .Usable)
+			count = 2
+		} else {
+			regions[0] = MemoryMapEntry.New(ramBase, ramBytes, .Usable)
+			count = 1
+		}
+		BootInfo{
+			magic: BOOT_INFO_MAGIC
+			arch: arch
+			protocol: proto
+			kernelPhysBase: ramBase
+			kernelVirtBase: kVirt
+			kernelSize: kSize
+			hhdmOffset: hhdm
+			memRegionCount: count
+			memRegions: regions
+			framebuffer: FramebufferInfo.LinearRgb(0x3000_0000u64, 1024u32, 768u32, 4096u32, 32u8)
+			serial: SerialDesc.DefaultForArch(arch)
+			cmdlineLen: 0
+			cmdline: Array.Zero()
+			acpiRsdpAddr: 0u64
+			dtbAddr: 0u64
+		}
+	}
+
+	/// Appends a physical memory map entry with overflow and capacity validation.
+	pub fun AddRegion(var self, entry: MemoryMapEntry) -> Unit ! OsError {
+		if self.memRegionCount >= MAX_BOOT_MEM_REGIONS {
+			return .Err(NewOsError(.OutOfRange, "lin-os.arch: boot memory map full"))
+		}
+		if entry.length == 0u64 {
+			return .Err(NewOsError(.InvalidInput, "lin-os.arch: memory region length must be > 0"))
+		}
+		if entry.baseAddr > 0xFFFF_FFFF_FFFF_FFFFu64 - entry.length {
+			return .Err(NewOsError(.OutOfRange, "lin-os.arch: memory region address overflow"))
+		}
+		self.memRegions[self.memRegionCount] = entry
+		self.memRegionCount += 1
+		.Ok(.())
+	}
+
+	/// Sets the kernel boot command line (up to `MAX_CMDLINE_LEN` bytes).
+	pub fun SetCmdline(var self, cmd: Slice[U8]) -> Unit ! OsError {
+		if cmd.Len() > MAX_CMDLINE_LEN {
+			return .Err(NewOsError(.InvalidInput, "lin-os.arch: cmdline exceeds 128 bytes"))
+		}
+		var i: I64 = 0
+		for i < cmd.Len() {
+			self.cmdline[i] = cmd[i]
+			i += 1
+		}
+		self.cmdlineLen = cmd.Len()
+		.Ok(.())
+	}
+
+	/// Validates magic, region integrity, non-overlap, and presence of usable physical RAM.
+	pub fun Validate(self) -> Unit ! OsError {
+		if self.magic != BOOT_INFO_MAGIC {
+			return .Err(NewOsError(.InvalidInput, "lin-os.arch: invalid BootInfo magic"))
+		}
+		if self.memRegionCount <= 0 || self.memRegionCount > MAX_BOOT_MEM_REGIONS {
+			return .Err(NewOsError(.InvalidInput, "lin-os.arch: invalid memory region count"))
+		}
+		var usableTotal: U64 = 0u64
+		var i: I64 = 0
+		for i < self.memRegionCount {
+			let a = self.memRegions[i]
+			if a.length == 0u64 || a.baseAddr > 0xFFFF_FFFF_FFFF_FFFFu64 - a.length {
+				return .Err(NewOsError(.InvalidInput, "lin-os.arch: malformed memory region bounds"))
+			}
+			let aEnd = a.baseAddr + a.length
+			var j = i + 1
+			for j < self.memRegionCount {
+				let b = self.memRegions[j]
+				if b.length == 0u64 || b.baseAddr > 0xFFFF_FFFF_FFFF_FFFFu64 - b.length {
+					return .Err(NewOsError(.InvalidInput, "lin-os.arch: malformed memory region bounds"))
+				}
+				let bEnd = b.baseAddr + b.length
+				if a.baseAddr < bEnd && b.baseAddr < aEnd {
+					return .Err(NewOsError(.InvalidInput, "lin-os.arch: overlapping memory map regions"))
+				}
+				j += 1
+			}
+			if a.kind == .Usable {
+				usableTotal += a.length
+			}
+			i += 1
+		}
+		if usableTotal == 0u64 {
+			return .Err(NewOsError(.OutOfMemory, "lin-os.arch: no usable physical memory in BootInfo"))
+		}
+		.Ok(.())
+	}
+
+	/// Returns total bytes across all `.Usable` memory regions.
+	pub fun TotalUsableBytes(self) -> U64 {
+		var total: U64 = 0u64
+		var i: I64 = 0
+		for i < self.memRegionCount {
+			if self.memRegions[i].kind == .Usable {
+				total += self.memRegions[i].length
+			}
+			i += 1
+		}
+		total
+	}
+
+	/// Returns total bytes across all firmware memory regions.
+	pub fun TotalMemoryBytes(self) -> U64 {
+		var total: U64 = 0u64
+		var i: I64 = 0
+		for i < self.memRegionCount {
+			total += self.memRegions[i].length
+			i += 1
+		}
+		total
+	}
+
+	/// Returns the lowest base physical address across usable/kernel regions.
+	pub fun LowestRamBase(self) -> U64 {
+		var found = false
+		var minBase: U64 = 0u64
+		var i: I64 = 0
+		for i < self.memRegionCount {
+			let r = self.memRegions[i]
+			if r.kind == .Usable || r.kind == .KernelImage {
+				if !found || r.baseAddr < minBase {
+					minBase = r.baseAddr
+					found = true
+				}
+			}
+			i += 1
+		}
+		minBase
+	}
+}

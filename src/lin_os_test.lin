@@ -1,0 +1,499 @@
+@file:When(BuildTarget.IS_TEST)
+
+import fs_bare
+import lin_os.arch
+import lin_os.drivers
+import lin_os.kernel
+import lin_os.mm
+import lin_os.vfs
+import net_bare
+import std.testing
+
+fun ExpectOk[T, E](res: T ! E) -> T where E: ToString {
+	match res {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+}
+
+fun ContainsBytes(haystack: Slice[U8], needle: Slice[U8]) -> Bool {
+	if needle.Len() == 0 {
+		return true
+	}
+	if haystack.Len() < needle.Len() {
+		return false
+	}
+	let limit = haystack.Len() - needle.Len()
+	var i: I64 = 0
+	for i <= limit {
+		var matched = true
+		var j: I64 = 0
+		for j < needle.Len() {
+			if haystack[i + j] != needle[j] {
+				matched = false
+				break
+			}
+			j += 1
+		}
+		if matched {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+@Test
+fun TestArchBootInfoAndTrapTable(t: ^testing.Test) {
+	var boot = arch.BootInfo.Default(.X86_64, 0x0010_0000u64, 1024u64 * 1024u64)
+	ExpectOk(boot.SetCmdline(b"console=ttyS0 root=/dev/ram0"))
+	ExpectOk(boot.Validate())
+	t.Equal(boot.arch, arch.ArchKind.X86_64)
+	t.Equal(boot.protocol, arch.BootProtocol.Uefi)
+	t.Equal(boot.arch.PageTableLevels(), 4)
+	t.Assert(boot.TotalUsableBytes() > 0u64)
+
+	// Reject bad magic.
+	var badMagic = boot
+	badMagic.magic = 0xDEADBEEFu64
+	match badMagic.Validate() {
+		.Ok(_) => panic "expected invalid magic error"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.InvalidInput)
+	}
+
+	// Reject overlapping memory regions.
+	var overlap = boot
+	ExpectOk(overlap.AddRegion(arch.MemoryMapEntry.New(0x0010_0000u64, 4096u64, .Reserved)))
+	match overlap.Validate() {
+		.Ok(_) => panic "expected overlap validation error"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.InvalidInput)
+	}
+
+	// Trap table registration, dispatch, and masking.
+	var traps = arch.TrapTable.New(.Aarch64)
+	ExpectOk(traps.RegisterKernelDefaults())
+	traps.EnableInterrupts()
+	t.Assert(traps.interruptsEnabled)
+
+	let tf = arch.TrapFrame.New(arch.VEC_SYSCALL, .Syscall, 0x4000u64, 0x8000u64, 0u64, true)
+	t.Equal(ExpectOk(traps.Dispatch(tf)), 300u32)
+	t.Equal(traps.VectorHitCount(arch.VEC_SYSCALL), 1u64)
+
+	traps.DisableVector(arch.VEC_SYSCALL)
+	match traps.Dispatch(tf) {
+		.Ok(_) => panic "expected masked vector error"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.PermissionDenied)
+	}
+	traps.EnableVector(arch.VEC_SYSCALL)
+	t.Equal(ExpectOk(traps.Dispatch(tf)), 300u32)
+	t.Equal(traps.totalTraps, 2u64)
+}
+
+@Test
+fun TestMmFrameAllocatorAndSlabBump(t: ^testing.Test) {
+	let boot = arch.BootInfo.Default(.X86_64, 0x0010_0000u64, 256u64 * 1024u64)
+	var fa = ExpectOk(mm.FrameAllocator.FromBootInfo(boot))
+	t.Equal(fa.TotalFrames(), 64)
+	// First 32 KiB (8 frames) reserved for kernel image.
+	t.Equal(fa.FreeFrames(), 56)
+
+	let f1 = ExpectOk(fa.AllocFrame())
+	let f2 = ExpectOk(fa.AllocFrame())
+	t.Assert(f1 != f2)
+	t.Assert(fa.IsAllocated(f1))
+	t.Equal(fa.FreeFrames(), 54)
+
+	// Contiguous allocation of 4 frames.
+	let contig = ExpectOk(fa.AllocContiguous(4))
+	t.Assert(fa.IsAllocated(contig))
+	t.Assert(fa.IsAllocated(contig + 3u64 * mm.PAGE_SIZE))
+	t.Equal(fa.FreeFrames(), 50)
+
+	// Free and reject double-free.
+	ExpectOk(fa.FreeFrame(f1))
+	t.Assert(!fa.IsAllocated(f1))
+	match fa.FreeFrame(f1) {
+		.Ok(_) => panic "expected double-free rejection"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.InvalidState)
+	}
+	// Reject unaligned free.
+	match fa.FreeFrame(f2 + 123u64) {
+		.Ok(_) => panic "expected alignment fault"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.AlignmentFault)
+	}
+
+	// Bump allocator alignment and bounds.
+	var bump = mm.BumpAllocator.New()
+	let off1 = ExpectOk(bump.Alloc(13, 8))
+	let off2 = ExpectOk(bump.Alloc(32, 16))
+	t.Equal(off1, 0)
+	t.Equal(off2, 16)
+	ExpectOk(bump.WriteAt(off2, b"kernel-bump-data"))
+	let rd: Array[U8, 16] = Array.Zero()
+	ExpectOk(bump.ReadAt(off2, rd.AsSlice()))
+	t.Assert(arch.BytesEq(rd.AsSlice(), b"kernel-bump-data"))
+	bump.Reset()
+	t.Equal(bump.UsedBytes(), 0)
+
+	// Kernel slab allocator small & medium classes + double-free check.
+	var slab = mm.KernelSlab.New()
+	let hSmall = ExpectOk(slab.Alloc(40))
+	let hMed = ExpectOk(slab.Alloc(200))
+	t.Equal(hSmall.capacity, mm.SLAB_SMALL_SIZE)
+	t.Equal(hMed.capacity, mm.SLAB_MEDIUM_SIZE)
+	t.Equal(slab.LiveObjects(), 2)
+	ExpectOk(slab.WriteObject(hSmall, 0, b"slab-item"))
+	let sr: Array[U8, 9] = Array.Zero()
+	ExpectOk(slab.ReadObject(hSmall, 0, sr.AsSlice()))
+	t.Assert(arch.BytesEq(sr.AsSlice(), b"slab-item"))
+	ExpectOk(slab.Free(hSmall))
+	match slab.Free(hSmall) {
+		.Ok(_) => panic "expected slab double-free rejection"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.InvalidState)
+	}
+	ExpectOk(slab.Free(hMed))
+	t.Equal(slab.LiveObjects(), 0)
+}
+
+@Test
+fun TestMmPageTableFourLevelAndSv39(t: ^testing.Test) {
+	// 1. 4-level 48-bit paging (x86_64 / AArch64).
+	let ptBox = box mm.PageTable.New(.FourLevel)
+	let userVa = 0x0000_0000_0040_0000u64
+	let userPa = 0x0000_0000_0020_0000u64
+	let guardVa = 0x0000_0000_003F_F000u64
+	let kernVa = 0xFFFF_FFFF_8000_0000u64
+	let kernPa = 0x0000_0000_0010_0000u64
+
+	ExpectOk((*ptBox).MapPage(userVa, userPa, mm.PageFlags.UserRw()))
+	ExpectOk((*ptBox).MapGuardPage(guardVa))
+	ExpectOk((*ptBox).MapPage(kernVa, kernPa, mm.PageFlags.KernelRx()))
+	t.Equal((*ptBox).MappedPageCount(), 2)
+	t.Equal((*ptBox).GuardPageCount(), 1)
+
+	// Translate preserving 12-bit page offset.
+	let tr = ExpectOk((*ptBox).Translate(userVa + 0x345u64))
+	t.Equal(tr.physAddr, userPa + 0x345u64)
+	t.Assert(tr.flags.user && tr.flags.read && tr.flags.write && !tr.flags.exec)
+
+	// Permission enforcement: user read/write OK, user exec denied, user accessing kernel denied.
+	t.Equal(ExpectOk((*ptBox).CheckAccess(userVa + 8u64, .Write, true)), userPa + 8u64)
+	match (*ptBox).CheckAccess(userVa, .Exec, true) {
+		.Ok(_) => panic "expected NX fault"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.PermissionDenied)
+	}
+	match (*ptBox).CheckAccess(kernVa, .Read, true) {
+		.Ok(_) => panic "expected supervisor-only fault"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.PermissionDenied)
+	}
+	t.Equal(ExpectOk((*ptBox).CheckAccess(kernVa + 4u64, .Exec, false)), kernPa + 4u64)
+
+	// Guard page must fault with GuardPageFault.
+	match (*ptBox).CheckAccess(guardVa + 16u64, .Write, true) {
+		.Ok(_) => panic "expected guard page fault"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.GuardPageFault)
+	}
+
+	// W^X enforcement rejects writable + executable page.
+	let rwx = mm.PageFlags{
+		read: true
+		write: true
+		exec: true
+		user: false
+		global: false
+		guard: false
+	}
+	match (*ptBox).MapPage(userVa + mm.PAGE_SIZE, userPa + mm.PAGE_SIZE, rwx) {
+		.Ok(_) => panic "expected W^X rejection"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.PermissionDenied)
+	}
+
+	// Non-canonical 48-bit virtual address rejected.
+	match (*ptBox).MapPage(0x0001_0000_0000_0000u64, userPa, mm.PageFlags.KernelRo()) {
+		.Ok(_) => panic "expected non-canonical error"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.OutOfRange)
+	}
+
+	// ProtectPage downgrade to read-only blocks subsequent writes.
+	ExpectOk((*ptBox).ProtectPage(userVa, mm.PageFlags.UserRo()))
+	match (*ptBox).CheckAccess(userVa, .Write, true) {
+		.Ok(_) => panic "expected write denial after ProtectPage"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.PermissionDenied)
+	}
+
+	// Unmap returns original physical frame and clears mapping.
+	t.Equal(ExpectOk((*ptBox).UnmapPage(userVa)), userPa)
+	t.Equal((*ptBox).MappedPageCount(), 1)
+	match (*ptBox).Translate(userVa) {
+		.Ok(_) => panic "expected NotMapped after unmap"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.NotMapped)
+	}
+
+	// 2. RISC-V Sv39 3-level paging.
+	let sv39Box = box mm.PageTable.ForArch(.Riscv64)
+	t.Equal((*sv39Box).Mode(), mm.PageTableMode.Sv39)
+	let rvVa = 0xFFFF_FFFF_8020_0000u64
+	let rvPa = 0x0000_0000_8020_0000u64
+	ExpectOk((*sv39Box).MapPage(rvVa, rvPa, mm.PageFlags.KernelRw()))
+	t.Equal(ExpectOk((*sv39Box).Translate(rvVa + 0xABCu64)).physAddr, rvPa + 0xABCu64)
+	match (*sv39Box).MapPage(0x0000_0080_0000_0000u64, rvPa, mm.PageFlags.KernelRo()) {
+		.Ok(_) => panic "expected Sv39 non-canonical rejection"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.OutOfRange)
+	}
+}
+
+@Test
+fun TestStandaloneDriversBlockAndNetTraits(t: ^testing.Test) {
+	// Standalone RamBlockDevice & VirtioBlkDriver directly implementing fs_bare.BlockDevice.
+	let ramBox = box drivers.RamBlockDevice.New()
+	var fs1 = ExpectOk(fs_bare.FsBare.Format(var *ramBox))
+	_ = ExpectOk(fs1.CreateFile(var *ramBox, b"/a.txt"))
+	t.Equal(ExpectOk(fs1.WriteFile(var *ramBox, b"/a.txt", 0, b"ram-ok")), 6)
+	let rb: Array[U8, 16] = Array.Zero()
+	let rn = ExpectOk(fs1.ReadFile(*ramBox, b"/a.txt", 0, rb.AsSlice()))
+	t.Assert(arch.BytesEq(rb.AsSlice()[0..rn], b"ram-ok"))
+
+	let vblkBox = box drivers.VirtioBlkDriver.New(0x1000_1000u64, 1u32, false)
+	t.Equal((*vblkBox).SectorCount(), (drivers.KERNEL_DISK_BYTES / 512) as U64)
+	var fs2 = ExpectOk(fs_bare.FsBare.Format(var *vblkBox))
+	_ = ExpectOk(fs2.CreateFile(var *vblkBox, b"/v.txt"))
+	t.Equal(ExpectOk(fs2.WriteFile(var *vblkBox, b"/v.txt", 0, b"virtio-blk")), 10)
+	t.Assert((*vblkBox).completedRequests > 0u64)
+
+	// Standalone LoopbackNicDriver directly implementing net_bare.NetDevice.
+	let macA = net_bare.MakeMac(0x02u8, 0u8, 0u8, 0u8, 0u8, 1u8)
+	let macB = net_bare.MakeMac(0x02u8, 0u8, 0u8, 0u8, 0u8, 2u8)
+	let nicA = box drivers.LoopbackNicDriver.New(macA, net_bare.DEFAULT_MTU, false)
+	let nicB = box drivers.LoopbackNicDriver.New(macB, net_bare.DEFAULT_MTU, false)
+	t.Assert((*nicA).SendFrame(b"ethernet-frame-payload"))
+	t.Equal((*nicA).TransferToPeer(var *nicB), 1)
+	let frameBuf: Array[U8, 64] = Array.Zero()
+	let fl = (*nicB).RecvFrame(frameBuf.AsSlice())
+	t.Assert(arch.BytesEq(frameBuf.AsSlice()[0..fl], b"ethernet-frame-payload"))
+}
+
+@Test
+fun TestVfsPathNormalizationAndVirtualMounts(t: ^testing.Test) {
+	t.Assert(ExpectOk(vfs.NormalizePath(b"/")).Equals(b"/"))
+	t.Assert(ExpectOk(vfs.NormalizePath(b"//etc/./motd/")).Equals(b"/etc/motd"))
+	t.Assert(ExpectOk(vfs.NormalizePath(b"/a///b/./c")).Equals(b"/a/b/c"))
+
+	// Reject traversal, relative, backslash, NUL, and empty paths.
+	match vfs.NormalizePath(b"") {
+		.Ok(_) => panic "expected empty path error"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.InvalidInput)
+	}
+	match vfs.NormalizePath(b"etc/passwd") {
+		.Ok(_) => panic "expected relative path error"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.PathTraversal)
+	}
+	match vfs.NormalizePath(b"/etc/../secret") {
+		.Ok(_) => panic "expected traversal error"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.PathTraversal)
+	}
+	match vfs.NormalizePath(b"/..") {
+		.Ok(_) => panic "expected root traversal error"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.PathTraversal)
+	}
+	match vfs.NormalizePath(b"/etc\\shadow") {
+		.Ok(_) => panic "expected backslash rejection"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.PathTraversal)
+	}
+}
+
+@Test
+fun TestEndToEndKernelBootSyscallsNetSchedShellHalt(t: ^testing.Test) {
+	let blkBox = box drivers.KernelBlockDevice.NewRam()
+	let cfg = kernel.KernelConfig.Default(.Aarch64, 0x4000_0000u64, 512u64 * 1024u64)
+	let nicBox = box drivers.KernelNetDevice.NewLoopback(cfg.netConfig.mac, net_bare.DEFAULT_MTU, true)
+
+	let kBox = box ExpectOk(kernel.LinKernel.Boot(cfg, var *blkBox, *nicBox))
+	t.Equal((*kBox).State(), kernel.KernelState.Running)
+	t.Equal((*kBox).BootStagesCompleted(), 6)
+	t.Equal((*kBox).pageTable.MappedPageCount(), 3)
+	t.Equal((*kBox).pageTable.GuardPageCount(), 1)
+
+	// 1. Verify UART boot banner and kernel guard page trap.
+	let uartOut: Array[U8, 256] = Array.Zero()
+	let bannerLen = (*kBox).console.DrainTx(uartOut.AsSlice())
+	t.Assert(ContainsBytes(uartOut.AsSlice()[0..bannerLen], b"lin-os 0.1.0 booting"))
+
+	let guardVa = cfg.bootInfo.kernelVirtBase + 2u64 * mm.PAGE_SIZE
+	match (*kBox).CheckVirtualAccess(guardVa, .Write, false) {
+		.Ok(_) => panic "expected guard page fault"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.GuardPageFault)
+	}
+	t.Equal((*kBox).irq.trapTable.VectorHitCount(arch.VEC_PAGE_FAULT), 1u64)
+
+	// 2. Map & translate an extra user page via kernel MM API, then unmap & free.
+	let physFrame = ExpectOk((*kBox).AllocPhysFrame())
+	let userVa = 0x0000_0000_0080_0000u64
+	ExpectOk((*kBox).MapVirtualPage(userVa, physFrame, mm.PageFlags.UserRw()))
+	t.Equal(ExpectOk((*kBox).TranslateVirtual(userVa + 0x77u64)).physAddr, physFrame + 0x77u64)
+	t.Equal(ExpectOk((*kBox).UnmapVirtualPage(userVa)), physFrame)
+	ExpectOk((*kBox).FreePhysFrame(physFrame))
+
+	// 3. VFS + fs-bare + syscall round-trip (/etc/motd, /dev/null, /dev/console, /proc/*).
+	let emptyIp: Array[U8, 4] = Array.Zero()
+	let emptyOut: Array[U8, 1] = Array.Zero()
+	_ = ExpectOk((*kBox).DispatchSyscall(.SysMkdir, 0i32, 0u32, b"/etc", b"", emptyOut.AsSlice(), emptyIp, 0u16))
+
+	let fd = ExpectOk((*kBox).SysOpen(b"/etc/motd", vfs.O_RDWR | vfs.O_CREAT | vfs.O_TRUNC))
+	t.Assert(fd >= 3i32)
+	t.Equal(ExpectOk((*kBox).SysWrite(fd, b"Welcome to lin-os!\n")), 19)
+	ExpectOk((*kBox).SysClose(fd))
+
+	let rfd = ExpectOk((*kBox).SysOpen(b"/etc/motd", vfs.O_RDONLY))
+	// Capability check: writing to O_RDONLY fd must fail with PermissionDenied.
+	match (*kBox).SysWrite(rfd, b"nope") {
+		.Ok(_) => panic "expected read-only fd write denial"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.PermissionDenied)
+	}
+	let fileBuf: Array[U8, 64] = Array.Zero()
+	let rn = ExpectOk((*kBox).SysRead(rfd, fileBuf.AsSlice()))
+	t.Assert(arch.BytesEq(fileBuf.AsSlice()[0..rn], b"Welcome to lin-os!\n"))
+	ExpectOk((*kBox).SysClose(rfd))
+
+	// /dev/null write & EOF read.
+	let nullFd = ExpectOk((*kBox).SysOpen(b"/dev/null", vfs.O_RDWR))
+	t.Equal(ExpectOk((*kBox).SysWrite(nullFd, b"discard-me")), 10)
+	t.Equal(ExpectOk((*kBox).SysRead(nullFd, fileBuf.AsSlice())), 0)
+	ExpectOk((*kBox).SysClose(nullFd))
+
+	// /dev/console stdin/stdout bridge.
+	t.Equal((*kBox).console.PushRxBytes(b"tty-in"), 6)
+	let conRead = ExpectOk((*kBox).SysRead(vfs.FD_STDIN, fileBuf.AsSlice()))
+	t.Assert(arch.BytesEq(fileBuf.AsSlice()[0..conRead], b"tty-in"))
+
+	// /proc/uptime & /proc/meminfo read-only enforcement.
+	match (*kBox).SysOpen(b"/proc/uptime", vfs.O_WRONLY) {
+		.Ok(_) => panic "expected /proc/uptime write denial"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.PermissionDenied)
+	}
+
+	// 4. RTOS deterministic scheduling via SpawnTask + AdvanceTicks + SysYield.
+	let workerA = ExpectOk((*kBox).SpawnTask(1u8, 5u32))
+	let workerB = ExpectOk((*kBox).SpawnTask(1u8, 5u32))
+	t.Equal((*kBox).sched.TaskCount(), 4i32)
+	_ = ExpectOk((*kBox).AdvanceTicks(25u64))
+	t.Equal((*kBox).UptimeTicks(), 25u64)
+	let beforeYield = (*kBox).CurrentTask()
+	let afterYield = ExpectOk((*kBox).SysYield())
+	t.Assert(afterYield != beforeYield)
+	t.Assert(afterYield == workerA || afterYield == workerB || afterYield == (*kBox).initTaskId)
+	ExpectOk((*kBox).TerminateTask(workerB))
+
+	// 5. net-bare UDP loopback exchange via SysNetSend + SysNetRecv.
+	let selfIp = cfg.netConfig.ipv4
+	let sent = ExpectOk((*kBox).SysNetSend(selfIp, cfg.defaultUdpPort, b"ping-from-lin-os"))
+	t.Equal(sent, 16)
+	let udpBuf: Array[U8, 128] = Array.Zero()
+	let recv = ExpectOk((*kBox).SysNetRecv(udpBuf.AsSlice()))
+	t.Assert(recv.received)
+	t.Equal(recv.len, 16)
+	t.Equal(recv.srcPort, cfg.defaultUdpPort)
+	t.Assert(net_bare.Ipv4Eq(recv.srcIp, selfIp))
+	t.Assert(arch.BytesEq(udpBuf.AsSlice()[0..recv.len], b"ping-from-lin-os"))
+
+	// 6. Interactive shell commands: uname, mem, ls, write, cat, netstat, ps, help, halt.
+	let shOut: Array[U8, 512] = Array.Zero()
+
+	let nUname = ExpectOk((*kBox).ExecShell(b"uname", shOut.AsSlice()))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nUname], b"lin-os 0.1.0 (aarch64)"))
+
+	let nMem = ExpectOk((*kBox).ExecShell(b"mem", shOut.AsSlice()))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nMem], b"frames: free="))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nMem], b"guard=1"))
+
+	let nWrite = ExpectOk((*kBox).ExecShell(b"write /note.txt hello pure lin kernel", shOut.AsSlice()))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nWrite], b"wrote 21 bytes to /note.txt"))
+
+	let nCat = ExpectOk((*kBox).ExecShell(b"cat /note.txt", shOut.AsSlice()))
+	t.Assert(arch.BytesEq(shOut.AsSlice()[0..nCat], b"hello pure lin kernel"))
+
+	let nProcUp = ExpectOk((*kBox).ExecShell(b"cat /proc/uptime", shOut.AsSlice()))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nProcUp], b"uptime_ticks=25"))
+
+	let nProcMem = ExpectOk((*kBox).ExecShell(b"cat /proc/meminfo", shOut.AsSlice()))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nProcMem], b"MemTotal:"))
+
+	let nLs = ExpectOk((*kBox).ExecShell(b"ls /", shOut.AsSlice()))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nLs], b"note.txt"))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nLs], b"dev/"))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nLs], b"proc/"))
+
+	let nNet = ExpectOk((*kBox).ExecShell(b"netstat", shOut.AsSlice()))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nNet], b"ip=10.0.2.15"))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nNet], b"udp_rx=1"))
+
+	let nPs = ExpectOk((*kBox).ExecShell(b"ps", shOut.AsSlice()))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nPs], b"pid=0"))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nPs], b"state=running"))
+
+	let nHalt = ExpectOk((*kBox).ExecShell(b"halt", shOut.AsSlice()))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nHalt], b"system halted cleanly"))
+	t.Equal((*kBox).State(), kernel.KernelState.Halted)
+
+	// Post-halt syscalls must fail cleanly with Halted.
+	match (*kBox).SysYield() {
+		.Ok(_) => panic "expected Halted error after halt"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.Halted)
+	}
+
+	// 7. Reboot with formatRootFs = false on the saved disk image and confirm fs-bare COW persistence!
+	let savedDisk = List[U8].WithCapacity(drivers.KERNEL_DISK_BYTES)
+	var z: I64 = 0
+	for z < drivers.KERNEL_DISK_BYTES {
+		savedDisk.Push(0u8)
+		z += 1
+	}
+	ExpectOk((*kBox).blkDev.CopyImageInto(savedDisk.AsSlice()))
+
+	var rebootCfg = cfg
+	rebootCfg.formatRootFs = false
+	let blkBox2 = box ExpectOk(drivers.KernelBlockDevice.NewRamFromImage(savedDisk.AsSlice()))
+	let nicBox2 = box drivers.KernelNetDevice.NewLoopback(cfg.netConfig.mac, net_bare.DEFAULT_MTU, true)
+	let kBox2 = box ExpectOk(kernel.LinKernel.Boot(rebootCfg, var *blkBox2, *nicBox2))
+	let nCat2 = ExpectOk((*kBox2).ExecShell(b"cat /note.txt", shOut.AsSlice()))
+	t.Assert(arch.BytesEq(shOut.AsSlice()[0..nCat2], b"hello pure lin kernel"))
+	ExpectOk((*kBox2).Halt())
+}
+
+@Test
+fun TestEndToEndRiscv64VirtioBootAndWireNet(t: ^testing.Test) {
+	let vblkBox = box drivers.KernelBlockDevice.NewVirtioBlk(0x1000_1000u64, 1u32, false)
+	t.Equal((*vblkBox).SectorCount(), (drivers.KERNEL_DISK_BYTES / 512) as U64)
+
+	let cfg = kernel.KernelConfig.Default(.Riscv64, 0x8000_0000u64, 256u64 * 1024u64)
+	let vnetBox = box ExpectOk(drivers.KernelNetDevice.NewVirtioNet(0x1000_2000u64, 2u32, cfg.netConfig.mac, net_bare.DEFAULT_MTU))
+
+	let kBox = box ExpectOk(kernel.LinKernel.Boot(cfg, var *vblkBox, *vnetBox))
+	t.Equal((*kBox).pageTable.Mode(), mm.PageTableMode.Sv39)
+	t.Equal((*kBox).bootInfo.protocol, arch.BootProtocol.DeviceTree)
+
+	// Shell uname reports riscv64.
+	let out: Array[U8, 256] = Array.Zero()
+	let n = ExpectOk((*kBox).ExecShell(b"uname", out.AsSlice()))
+	t.Assert(ContainsBytes(out.AsSlice()[0..n], b"riscv64"))
+
+	// VirtIO-Blk persistence through VFS.
+	_ = ExpectOk((*kBox).ExecShell(b"write /rv.txt sv39-virtio-ok", out.AsSlice()))
+	let cn = ExpectOk((*kBox).ExecShell(b"cat /rv.txt", out.AsSlice()))
+	t.Assert(arch.BytesEq(out.AsSlice()[0..cn], b"sv39-virtio-ok"))
+	t.Assert((*kBox).blkDev.completedRequests > 0u64)
+
+	// VirtIO-Net wire TX -> RX loopback round-trip (12-byte virtio_net_hdr_v1 + Ethernet frame).
+	let sent = ExpectOk((*kBox).SysNetSend(cfg.netConfig.ipv4, cfg.defaultUdpPort, b"virtio-udp"))
+	t.Equal(sent, 10)
+	let wireBuf: Array[U8, 1620] = Array.Zero()
+	let wireLen = (*kBox).netDev.PopWireTx(wireBuf.AsSlice())
+	t.Assert(wireLen > drivers.VIRTIO_NET_HDR_LEN)
+	t.Assert((*kBox).netDev.InjectWireRx(wireBuf.AsSlice()[0..wireLen]))
+
+	let rxBuf: Array[U8, 64] = Array.Zero()
+	let rx = ExpectOk((*kBox).SysNetRecv(rxBuf.AsSlice()))
+	t.Assert(rx.received)
+	t.Assert(arch.BytesEq(rxBuf.AsSlice()[0..rx.len], b"virtio-udp"))
+
+	ExpectOk((*kBox).Halt())
+}

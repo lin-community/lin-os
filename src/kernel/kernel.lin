@@ -1,0 +1,728 @@
+//! Zero-GC pure-Lin microkernel / unikernel orchestrator (`LinKernel`, Layer 4).
+//!
+//! Strictly composes:
+//! - `lin_os.arch` (boot descriptor & trap table)
+//! - `lin_os.mm` (physical frame bitmap, 4-level/Sv39 page tables, slab & bump allocators)
+//! - `lin_os.drivers` (UART serial console, `KernelBlockDevice` (`fs_bare.BlockDevice`), `KernelNetDevice` (`net_bare.NetDevice`))
+//! - `lin_os.vfs` (VFS router mounting `fs_bare.FsBare` + `/dev/*` + `/proc/*`)
+//! - `rtos.Kernel` (deterministic O(1) priority scheduler, tickless timer wheel, IPC)
+//! - `net_bare.NetStack` (ARP, IPv4/IPv6, ICMP, UDP, TCP)
+@file:NoGC
+
+import fs_bare
+import lin_os.arch
+import lin_os.drivers
+import lin_os.mm
+import lin_os.vfs
+import net_bare
+import rtos
+
+/// Lifecycle state of a `LinKernel` instance.
+pub enum KernelState {
+	Uninitialized
+	Booting
+	Running
+	Halted
+}
+
+def KernelState: Eq, ToString {
+	pub fun Code(self) -> U8 {
+		match self {
+			.Uninitialized => 0u8
+			.Booting => 1u8
+			.Running => 2u8
+			.Halted => 3u8
+		}
+	}
+
+	pub fun Eq(self, other: KernelState) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Uninitialized => "uninitialized"
+			.Booting => "booting"
+			.Running => "running"
+			.Halted => "halted"
+		}
+	}
+}
+
+/// Boot configuration passed to `LinKernel.Boot`.
+pub struct KernelConfig {
+	pub bootInfo: arch.BootInfo
+	pub netConfig: net_bare.NetConfig
+	pub defaultUdpPort: U16
+	pub tickFreqHz: U64
+	pub timeSliceTicks: U32
+	pub formatRootFs: Bool
+}
+
+def KernelConfig {
+	/// Builds a deterministic default boot configuration for `archKind` with loopback networking.
+	pub fun Default(archKind: arch.ArchKind, ramBase: U64, ramBytes: U64) -> KernelConfig {
+		let mac = net_bare.MakeMac(0x02u8, 0x4Cu8, 0x49u8, 0x4Eu8, 0x00u8, 0x01u8)
+		let ip = net_bare.MakeIpv4(10u8, 0u8, 2u8, 15u8)
+		let mask = net_bare.MakeIpv4(255u8, 255u8, 255u8, 0u8)
+		let gw = net_bare.MakeIpv4(10u8, 0u8, 2u8, 2u8)
+		KernelConfig{
+			bootInfo: arch.BootInfo.Default(archKind, ramBase, ramBytes)
+			netConfig: net_bare.NetConfig.New(mac, ip, mask, gw)
+			defaultUdpPort: 8080u16
+			tickFreqHz: 1000u64
+			timeSliceTicks: 10u32
+			formatRootFs: true
+		}
+	}
+}
+
+fun MapRtosError(e: rtos.RtosError) -> arch.OsError {
+	arch.NewOsError(.SchedError, e.message)
+}
+
+fun MapNetError(e: net_bare.NetError) -> arch.OsError {
+	arch.NewOsError(.NetError, e.message)
+}
+
+fun ArchNameBytes(a: arch.ArchKind) -> Slice[U8] {
+	match a {
+		.X86_64 => b"x86_64"
+		.Aarch64 => b"aarch64"
+		.Riscv64 => b"riscv64"
+	}
+}
+
+fun TaskStateBytes(st: rtos.TaskState) -> Slice[U8] {
+	match st {
+		.Unused => b"unused"
+		.Ready => b"ready"
+		.Running => b"running"
+		.BlockedSleep => b"sleep"
+		.BlockedMutex => b"mutex"
+		.BlockedSem => b"sem"
+		.BlockedQueueSend => b"qsend"
+		.BlockedQueueRecv => b"qrecv"
+		.BlockedEvent => b"event"
+		.Suspended => b"susp"
+		.Terminated => b"term"
+	}
+}
+
+/// Complete zero-GC pure-Lin microkernel / unikernel orchestrator.
+pub struct LinKernel {
+	state: KernelState
+	bootStagesCompleted: I64
+	pub bootInfo: arch.BootInfo
+	pub frames: mm.FrameAllocator
+	pub pageTable: mm.PageTable
+	pub bump: mm.BumpAllocator
+	pub slab: mm.KernelSlab
+	pub console: drivers.UartConsole
+	pub blkDev: drivers.KernelBlockDevice
+	pub netDev: drivers.KernelNetDevice
+	pub vfs: vfs.VfsRouter
+	pub sched: rtos.Kernel
+	pub irq: KernelIrqController
+	pub clock: KernelSystemClock
+	pub ctxHook: KernelContextHook
+	pub netStack: net_bare.NetStack
+	pub defaultUdpSock: I64
+	pub initTaskId: I32
+	pub idleTaskId: I32
+	pub syscallStats: SyscallStats
+}
+
+def LinKernel {
+	/// Executes the deterministic 6-stage microkernel boot sequence:
+	/// 1. Architecture validation & trap/IRQ table initialization (`lin_os.arch`)
+	/// 2. Physical frame allocator, 4-level/Sv39 page tables (with guard page), & slab/bump (`lin_os.mm`)
+	/// 3. UART serial console ring initialization (`lin_os.drivers`)
+	/// 4. Deterministic RTOS scheduler init + `init`/`idle` task bring-up (`rtos`)
+	/// 5. VFS router mounting `fs-bare` rootfs (`/`) + `/dev/*` + `/proc/*` (`lin_os.vfs`, `fs_bare`)
+	/// 6. `net-bare` TCP/IP stack bring-up, loopback ARP seed, and default UDP socket bind (`net_bare`)
+	pub fun Boot(
+		config: KernelConfig,
+		var blkDev: drivers.KernelBlockDevice,
+		netDev: drivers.KernelNetDevice,
+	) -> LinKernel ! arch.OsError {
+		// Stage 1: Arch & trap table init.
+		try config.bootInfo.Validate()
+		var traps = arch.TrapTable.New(config.bootInfo.arch)
+		try traps.RegisterKernelDefaults()
+		traps.EnableInterrupts()
+
+		// Stage 2: MM init (physical frame bitmap + virtual page table + guard page + bump/slab).
+		var frames = try mm.FrameAllocator.FromBootInfo(config.bootInfo)
+		var pt = mm.PageTable.ForArch(config.bootInfo.arch)
+		let kTextPhys = try frames.AllocFrame()
+		let kDataPhys = try frames.AllocFrame()
+		let kStackPhys = try frames.AllocFrame()
+		let kBase = config.bootInfo.kernelVirtBase
+		try pt.MapPage(kBase, kTextPhys, mm.PageFlags.KernelRx())
+		try pt.MapPage(kBase + mm.PAGE_SIZE, kDataPhys, mm.PageFlags.KernelRw())
+		try pt.MapGuardPage(kBase + 2u64 * mm.PAGE_SIZE)
+		try pt.MapPage(kBase + 3u64 * mm.PAGE_SIZE, kStackPhys, mm.PageFlags.KernelRw())
+
+		let bump = mm.BumpAllocator.New()
+		let slab = mm.KernelSlab.New()
+
+		// Stage 3: UART console init.
+		var console = drivers.UartConsole.New(config.bootInfo.serial)
+		_ = console.WriteLine(b"lin-os 0.1.0 booting...")
+
+		// Stage 4: RTOS scheduler init (direct rtos.Kernel reuse).
+		var irq = KernelIrqController.New(traps)
+		let clock = KernelSystemClock.New(config.tickFreqHz)
+		var ctxHook = KernelContextHook.New()
+		var sched = rtos.Kernel.New(rtos.KernelConfig.Preemptive(config.timeSliceTicks))
+		let initId = match sched.SpawnTask(1u8, config.timeSliceTicks, var irq, var ctxHook) {
+			.Ok(id) => id
+			.Err(e) => return .Err(MapRtosError(e))
+		}
+		let idleId = match sched.SpawnTask(rtos.PRIORITY_LOWEST, config.timeSliceTicks, var irq, var ctxHook) {
+			.Ok(id) => id
+			.Err(e) => return .Err(MapRtosError(e))
+		}
+		_ = sched.Schedule(var irq, var ctxHook)
+
+		// Stage 5: VFS mounting fs-bare rootfs (/).
+		let vfsRouter = if config.formatRootFs {
+			try vfs.VfsRouter.MountFormatted(var blkDev)
+		} else {
+			try vfs.VfsRouter.MountExisting(blkDev)
+		}
+
+		// Stage 6: net-bare TCP/IP stack init.
+		var netStack = net_bare.NetStack.New(config.netConfig)
+		netStack.InsertArp(config.netConfig.ipv4, config.netConfig.mac, 0u64)
+		let udpPort = if config.defaultUdpPort == 0u16 {
+			8080u16
+		} else {
+			config.defaultUdpPort
+		}
+		let udpSock = match netStack.UdpBind(udpPort) {
+			.Ok(s) => s
+			.Err(e) => return .Err(MapNetError(e))
+		}
+
+		_ = console.WriteLine(b"lin-os boot complete.")
+		.Ok(LinKernel{
+			state: .Running
+			bootStagesCompleted: 6
+			bootInfo: config.bootInfo
+			frames: frames
+			pageTable: pt
+			bump: bump
+			slab: slab
+			console: console
+			blkDev: blkDev
+			netDev: netDev
+			vfs: vfsRouter
+			sched: sched
+			irq: irq
+			clock: clock
+			ctxHook: ctxHook
+			netStack: netStack
+			defaultUdpSock: udpSock
+			initTaskId: initId
+			idleTaskId: idleId
+			syscallStats: SyscallStats.Zero()
+		})
+	}
+
+	fun EnsureRunning(self) -> Unit ! arch.OsError {
+		if self.state == .Halted {
+			return .Err(arch.NewOsError(.Halted, "lin-os.kernel: kernel is halted"))
+		}
+		if self.state != .Running {
+			return .Err(arch.NewOsError(.InvalidState, "lin-os.kernel: kernel is not running"))
+		}
+		.Ok(.())
+	}
+
+	pub fun State(self) -> KernelState {
+		self.state
+	}
+
+	pub fun BootStagesCompleted(self) -> I64 {
+		self.bootStagesCompleted
+	}
+
+	pub fun UptimeTicks(self) -> U64 {
+		self.clock.nowTicks
+	}
+
+	/// Advances the monotonic kernel clock by `deltaTicks`, updates `rtos` time/timers,
+	/// dispatches the timer IRQ trap vector, and runs the O(1) scheduler.
+	pub fun AdvanceTicks(var self, deltaTicks: U64) -> I32 ! arch.OsError {
+		try self.EnsureRunning()
+		self.clock.Advance(deltaTicks)
+		let tf = arch.TrapFrame.New(arch.VEC_TIMER_IRQ, .TimerIrq, 0u64, 0u64, 0u64, false)
+		_ = try self.irq.trapTable.Dispatch(tf)
+		self.sched.AdvanceTime(self.clock.nowTicks, var self.irq)
+		.Ok(self.sched.Schedule(var self.irq, var self.ctxHook))
+	}
+
+	/// Spawns a new task in the `rtos.Kernel` scheduler and schedules immediately if higher priority.
+	pub fun SpawnTask(var self, priority: U8, timeSliceTicks: U32) -> I32 ! arch.OsError {
+		try self.EnsureRunning()
+		match self.sched.SpawnTask(priority, timeSliceTicks, var self.irq, var self.ctxHook) {
+			.Ok(id) => .Ok(id)
+			.Err(e) => .Err(MapRtosError(e))
+		}
+	}
+
+	/// Runs the `rtos.Kernel` O(1) priority scheduler and returns the selected task ID.
+	pub fun Schedule(var self) -> I32 ! arch.OsError {
+		try self.EnsureRunning()
+		.Ok(self.sched.Schedule(var self.irq, var self.ctxHook))
+	}
+
+	/// Terminates a task inside `rtos.Kernel`.
+	pub fun TerminateTask(var self, taskId: I32) -> Unit ! arch.OsError {
+		try self.EnsureRunning()
+		match self.sched.TerminateTask(taskId, var self.irq, var self.ctxHook) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapRtosError(e))
+		}
+	}
+
+	pub fun CurrentTask(self) -> I32 {
+		self.sched.CurrentTask()
+	}
+
+	/// Allocates one 4 KiB physical frame from `mm.FrameAllocator`.
+	pub fun AllocPhysFrame(var self) -> U64 ! arch.OsError {
+		try self.EnsureRunning()
+		self.frames.AllocFrame()
+	}
+
+	/// Frees one 4 KiB physical frame back to `mm.FrameAllocator`.
+	pub fun FreePhysFrame(var self, physAddr: U64) -> Unit ! arch.OsError {
+		try self.EnsureRunning()
+		self.frames.FreeFrame(physAddr)
+	}
+
+	/// Maps a 4 KiB virtual page in `mm.PageTable`.
+	pub fun MapVirtualPage(var self, virtAddr: U64, physAddr: U64, flags: mm.PageFlags) -> Unit ! arch.OsError {
+		try self.EnsureRunning()
+		self.pageTable.MapPage(virtAddr, physAddr, flags)
+	}
+
+	/// Maps a non-present guard page in `mm.PageTable`.
+	pub fun MapGuardPage(var self, virtAddr: U64) -> Unit ! arch.OsError {
+		try self.EnsureRunning()
+		self.pageTable.MapGuardPage(virtAddr)
+	}
+
+	/// Unmaps a virtual page from `mm.PageTable`, returning its previous physical frame address.
+	pub fun UnmapVirtualPage(var self, virtAddr: U64) -> U64 ! arch.OsError {
+		try self.EnsureRunning()
+		self.pageTable.UnmapPage(virtAddr)
+	}
+
+	/// Translates `virtAddr` through `mm.PageTable`.
+	pub fun TranslateVirtual(self, virtAddr: U64) -> mm.TranslationResult ! arch.OsError {
+		self.pageTable.Translate(virtAddr)
+	}
+
+	/// Checks R/W/X/U access permissions for `virtAddr`, recording a `VEC_PAGE_FAULT` trap on denial/guard fault.
+	pub fun CheckVirtualAccess(var self, virtAddr: U64, access: mm.AccessKind, fromUser: Bool) -> U64 ! arch.OsError {
+		match self.pageTable.CheckAccess(virtAddr, access, fromUser) {
+			.Ok(pa) => .Ok(pa)
+			.Err(e) => {
+				let tf = arch.TrapFrame.New(arch.VEC_PAGE_FAULT, .PageFault, 0u64, 0u64, virtAddr, fromUser)
+				_ = self.irq.trapTable.Dispatch(tf)
+				.Err(e)
+			}
+		}
+	}
+
+	/// Builds a consistent `vfs.VfsSnapshot` for `/proc/uptime` and `/proc/meminfo`.
+	pub fun BuildVfsSnapshot(self) -> vfs.VfsSnapshot {
+		vfs.VfsSnapshot{
+			uptimeTicks: self.clock.nowTicks
+			tickFreqHz: self.clock.freqHz
+			totalMemBytes: self.frames.TotalBytes()
+			freeMemBytes: self.frames.FreeBytes()
+			mappedPages: self.pageTable.MappedPageCount()
+			guardPages: self.pageTable.GuardPageCount()
+			slabUsedBytes: self.slab.UsedBytes()
+			activeTasks: self.sched.TaskCount()
+			fsGeneration: self.vfs.FsGeneration()
+			fsFreeBlocks: self.vfs.FsFreeBlocks()
+		}
+	}
+
+	/// Polls `net_bare.NetStack` on the attached `KernelNetDevice` and returns frames processed.
+	pub fun PollNetwork(var self) -> I64 ! arch.OsError {
+		try self.EnsureRunning()
+		let processed = self.netStack.Poll(var self.netDev, self.clock.NowMs())
+		if processed > 0 {
+			let tf = arch.TrapFrame.New(arch.VEC_NET_IRQ, .NetIrq, 0u64, 0u64, 0u64, false)
+			_ = self.irq.trapTable.Dispatch(tf)
+		}
+		.Ok(processed)
+	}
+
+	/// Inserts an ARP entry into `net_bare.NetStack`.
+	pub fun AddArpEntry(var self, ip: Array[U8, 4], mac: Array[U8, 6]) {
+		self.netStack.InsertArp(ip, mac, self.clock.NowMs())
+	}
+
+	/// Sends an ICMPv4 Echo Request over `net_bare.NetStack`.
+	pub fun SendIcmpPing(var self, dstIp: Array[U8, 4], id: U16, seq: U16, payload: Slice[U8]) -> Unit ! arch.OsError {
+		try self.EnsureRunning()
+		match self.netStack.SendIcmpEchoRequest(var self.netDev, dstIp, id, seq, payload, self.clock.NowMs()) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapNetError(e))
+		}
+	}
+
+	/// Syscall: opens `path` with `flags` through `VfsRouter`.
+	pub fun SysOpen(var self, path: Slice[U8], flags: U32) -> I32 ! arch.OsError {
+		try self.EnsureRunning()
+		self.RecordSyscallTrap()
+		self.syscallStats.total += 1u64
+		self.syscallStats.opens += 1u64
+		self.vfs.Open(var self.blkDev, path, flags, self.sched.CurrentTask())
+	}
+
+	/// Syscall: reads up to `dst.Len()` bytes from `fd`.
+	pub fun SysRead(var self, fd: I32, dst: Slice[U8]) -> I64 ! arch.OsError {
+		try self.EnsureRunning()
+		self.RecordSyscallTrap()
+		self.syscallStats.total += 1u64
+		self.syscallStats.reads += 1u64
+		let snap = self.BuildVfsSnapshot()
+		self.vfs.Read(self.blkDev, var self.console, snap, fd, dst)
+	}
+
+	/// Syscall: writes `data` to `fd`.
+	pub fun SysWrite(var self, fd: I32, data: Slice[U8]) -> I64 ! arch.OsError {
+		try self.EnsureRunning()
+		self.RecordSyscallTrap()
+		self.syscallStats.total += 1u64
+		self.syscallStats.writes += 1u64
+		self.vfs.Write(var self.blkDev, var self.console, fd, data)
+	}
+
+	/// Syscall: closes open descriptor `fd`.
+	pub fun SysClose(var self, fd: I32) -> Unit ! arch.OsError {
+		try self.EnsureRunning()
+		self.RecordSyscallTrap()
+		self.syscallStats.total += 1u64
+		self.syscallStats.closes += 1u64
+		self.vfs.Close(fd)
+	}
+
+	/// Syscall: yields the running task in `rtos.Kernel` and returns the next scheduled task ID.
+	pub fun SysYield(var self) -> I32 ! arch.OsError {
+		try self.EnsureRunning()
+		self.RecordSyscallTrap()
+		self.syscallStats.total += 1u64
+		self.syscallStats.yields += 1u64
+		.Ok(self.sched.Yield(var self.irq, var self.ctxHook))
+	}
+
+	/// Syscall: transmits a UDP datagram via `net_bare.NetStack` on the kernel's bound UDP socket.
+	pub fun SysNetSend(var self, dstIp: Array[U8, 4], dstPort: U16, payload: Slice[U8]) -> I64 ! arch.OsError {
+		try self.EnsureRunning()
+		self.RecordSyscallTrap()
+		self.syscallStats.total += 1u64
+		self.syscallStats.netSends += 1u64
+		match self.netStack.UdpSendTo(var self.netDev, self.defaultUdpSock, dstIp, dstPort, payload, self.clock.NowMs()) {
+			.Ok(n) => .Ok(n)
+			.Err(e) => .Err(MapNetError(e))
+		}
+	}
+
+	/// Syscall: polls `net_bare.NetStack` and pops the next received UDP datagram into `dst`.
+	pub fun SysNetRecv(var self, dst: Slice[U8]) -> NetRecvResult ! arch.OsError {
+		try self.EnsureRunning()
+		self.RecordSyscallTrap()
+		self.syscallStats.total += 1u64
+		self.syscallStats.netRecvs += 1u64
+		_ = self.netStack.Poll(var self.netDev, self.clock.NowMs())
+		match self.netStack.UdpRecvFrom(self.defaultUdpSock, dst) {
+			.Ok(opt) => match opt {
+				.Some(info) => .Ok(NetRecvResult{
+					received: true
+					len: info.len
+					srcIp: info.srcIp
+					srcPort: info.srcPort
+				})
+				.None => .Ok(NetRecvResult{
+					received: false
+					len: 0
+					srcIp: Array.Zero()
+					srcPort: 0u16
+				})
+			}
+			.Err(e) => .Err(MapNetError(e))
+		}
+	}
+
+	fun RecordSyscallTrap(var self) {
+		let tf = arch.TrapFrame.New(arch.VEC_SYSCALL, .Syscall, 0u64, 0u64, 0u64, true)
+		_ = self.irq.trapTable.Dispatch(tf)
+	}
+
+	/// Unified syscall table dispatcher covering `SysRead`, `SysWrite`, `SysOpen`, `SysClose`,
+	/// `SysYield`, `SysNetSend`, `SysNetRecv`, `SysGetPid`, `SysUptime`, `SysMkdir`, and `SysUnlink`.
+	pub fun DispatchSyscall(
+		var self,
+		num: SyscallNum,
+		fd: I32,
+		flags: U32,
+		path: Slice[U8],
+		inBuf: Slice[U8],
+		outBuf: Slice[U8],
+		dstIp: Array[U8, 4],
+		dstPort: U16,
+	) -> SyscallResult ! arch.OsError {
+		match num {
+			.SysRead => {
+				let n = try self.SysRead(fd, outBuf)
+				.Ok(SyscallResult.Value(n))
+			}
+			.SysWrite => {
+				let n = try self.SysWrite(fd, inBuf)
+				.Ok(SyscallResult.Value(n))
+			}
+			.SysOpen => {
+				let newFd = try self.SysOpen(path, flags)
+				.Ok(SyscallResult.Value(newFd as I64))
+			}
+			.SysClose => {
+				try self.SysClose(fd)
+				.Ok(SyscallResult.Value(0))
+			}
+			.SysYield => {
+				let next = try self.SysYield()
+				.Ok(SyscallResult.Value(next as I64))
+			}
+			.SysNetSend => {
+				let n = try self.SysNetSend(dstIp, dstPort, inBuf)
+				.Ok(SyscallResult.Value(n))
+			}
+			.SysNetRecv => {
+				let res = try self.SysNetRecv(outBuf)
+				.Ok(SyscallResult{
+					value: if res.received { res.len } else { 0 }
+					srcIp: res.srcIp
+					srcPort: res.srcPort
+				})
+			}
+			.SysGetPid => {
+				try self.EnsureRunning()
+				self.RecordSyscallTrap()
+				self.syscallStats.total += 1u64
+				self.syscallStats.misc += 1u64
+				.Ok(SyscallResult.Value(self.sched.CurrentTask() as I64))
+			}
+			.SysUptime => {
+				try self.EnsureRunning()
+				self.RecordSyscallTrap()
+				self.syscallStats.total += 1u64
+				self.syscallStats.misc += 1u64
+				.Ok(SyscallResult.Value(self.clock.nowTicks as I64))
+			}
+			.SysMkdir => {
+				try self.EnsureRunning()
+				self.RecordSyscallTrap()
+				self.syscallStats.total += 1u64
+				self.syscallStats.misc += 1u64
+				try self.vfs.Mkdir(var self.blkDev, path)
+				.Ok(SyscallResult.Value(0))
+			}
+			.SysUnlink => {
+				try self.EnsureRunning()
+				self.RecordSyscallTrap()
+				self.syscallStats.total += 1u64
+				self.syscallStats.misc += 1u64
+				try self.vfs.Unlink(var self.blkDev, path)
+				.Ok(SyscallResult.Value(0))
+			}
+		}
+	}
+
+	/// Executes an interactive shell command (`uname`, `mem`, `ls`, `cat`, `write`, `netstat`, `ps`, `halt`, `help`),
+	/// writing human-readable ASCII output into `outBuf` and mirroring it to the UART console.
+	pub fun ExecShell(var self, cmdLine: Slice[U8], outBuf: Slice[U8]) -> I64 ! arch.OsError {
+		try self.EnsureRunning()
+		let parsed = ParseShellLine(cmdLine)
+		var pos: I64 = 0
+
+		match parsed.kind {
+			.Empty => return .Ok(0)
+			.Uname => {
+				pos = arch.AppendBytes(outBuf, pos, b"lin-os 0.1.0 (")
+				pos = arch.AppendBytes(outBuf, pos, ArchNameBytes(self.bootInfo.arch))
+				pos = arch.AppendBytes(outBuf, pos, b") pure-lin-microkernel\n")
+			}
+			.Mem => {
+				pos = arch.AppendBytes(outBuf, pos, b"frames: free=")
+				pos = arch.AppendI64Dec(outBuf, pos, self.frames.FreeFrames())
+				pos = arch.AppendBytes(outBuf, pos, b"/")
+				pos = arch.AppendI64Dec(outBuf, pos, self.frames.TotalFrames())
+				pos = arch.AppendBytes(outBuf, pos, b" (")
+				pos = arch.AppendU64Dec(outBuf, pos, self.frames.FreeBytes())
+				pos = arch.AppendBytes(outBuf, pos, b" B free)\npages: mapped=")
+				pos = arch.AppendI64Dec(outBuf, pos, self.pageTable.MappedPageCount())
+				pos = arch.AppendBytes(outBuf, pos, b" guard=")
+				pos = arch.AppendI64Dec(outBuf, pos, self.pageTable.GuardPageCount())
+				pos = arch.AppendBytes(outBuf, pos, b" tlb_flushes=")
+				pos = arch.AppendU64Dec(outBuf, pos, self.pageTable.TlbFlushes())
+				pos = arch.AppendBytes(outBuf, pos, b"\nslab: used=")
+				pos = arch.AppendI64Dec(outBuf, pos, self.slab.UsedBytes())
+				pos = arch.AppendBytes(outBuf, pos, b"/")
+				pos = arch.AppendI64Dec(outBuf, pos, self.slab.TotalBytes())
+				pos = arch.AppendBytes(outBuf, pos, b" B bump=")
+				pos = arch.AppendI64Dec(outBuf, pos, self.bump.UsedBytes())
+				pos = arch.AppendBytes(outBuf, pos, b" B\n")
+			}
+			.Ls => {
+				let targetPath = if parsed.arg1End > parsed.arg1Start {
+					cmdLine[parsed.arg1Start..parsed.arg1End]
+				} else {
+					b"/"
+				}
+				let entries: Array[fs_bare.DirEntryInfo, 32] = Array.Zero()
+				let count = try self.vfs.ListDir(targetPath, entries.AsSlice())
+				var i: I64 = 0
+				for i < count {
+					let ent = entries[i]
+					let nLen = ent.nameLen as I64
+					pos = arch.AppendBytes(outBuf, pos, ent.name.AsSlice()[0..nLen])
+					if ent.kind == .Dir {
+						pos = arch.AppendByte(outBuf, pos, b'/')
+					}
+					pos = arch.AppendByte(outBuf, pos, b'\n')
+					i += 1
+				}
+			}
+			.Cat => {
+				if parsed.arg1End <= parsed.arg1Start {
+					return .Err(arch.NewOsError(.InvalidInput, "shell: cat requires <path>"))
+				}
+				let path = cmdLine[parsed.arg1Start..parsed.arg1End]
+				let fd = try self.SysOpen(path, vfs.O_RDONLY)
+				let scratch: Array[U8, 512] = Array.Zero()
+				var done = false
+				for !done {
+					match self.SysRead(fd, scratch.AsSlice()) {
+						.Ok(n) => {
+							if n <= 0 {
+								done = true
+							} else {
+								pos = arch.AppendBytes(outBuf, pos, scratch.AsSlice()[0..n])
+								if pos >= outBuf.Len() {
+									done = true
+								}
+							}
+						}
+						.Err(e) => {
+							_ = self.SysClose(fd)
+							return .Err(e)
+						}
+					}
+				}
+				try self.SysClose(fd)
+			}
+			.Write => {
+				if parsed.arg1End <= parsed.arg1Start {
+					return .Err(arch.NewOsError(.InvalidInput, "shell: write requires <path> <text>"))
+				}
+				let path = cmdLine[parsed.arg1Start..parsed.arg1End]
+				let body = if parsed.arg2End > parsed.arg2Start {
+					cmdLine[parsed.arg2Start..parsed.arg2End]
+				} else {
+					b""
+				}
+				let fd = try self.SysOpen(path, vfs.O_WRONLY | vfs.O_CREAT | vfs.O_TRUNC)
+				let written = match self.SysWrite(fd, body) {
+					.Ok(n) => n
+					.Err(e) => {
+						_ = self.SysClose(fd)
+						return .Err(e)
+					}
+				}
+				try self.SysClose(fd)
+				pos = arch.AppendBytes(outBuf, pos, b"wrote ")
+				pos = arch.AppendI64Dec(outBuf, pos, written)
+				pos = arch.AppendBytes(outBuf, pos, b" bytes to ")
+				pos = arch.AppendBytes(outBuf, pos, path)
+				pos = arch.AppendByte(outBuf, pos, b'\n')
+			}
+			.Netstat => {
+				let st = self.netStack.Stats()
+				pos = arch.AppendBytes(outBuf, pos, b"ip=")
+				pos = arch.AppendIpv4(outBuf, pos, self.netStack.Ipv4Addr())
+				pos = arch.AppendBytes(outBuf, pos, b" mac=")
+				pos = arch.AppendMac(outBuf, pos, self.netStack.MacAddr())
+				pos = arch.AppendBytes(outBuf, pos, b"\nrx_frames=")
+				pos = arch.AppendI64Dec(outBuf, pos, st.rxFrames)
+				pos = arch.AppendBytes(outBuf, pos, b" tx_frames=")
+				pos = arch.AppendI64Dec(outBuf, pos, st.txFrames)
+				pos = arch.AppendBytes(outBuf, pos, b" udp_tx=")
+				pos = arch.AppendI64Dec(outBuf, pos, st.udpTx)
+				pos = arch.AppendBytes(outBuf, pos, b" udp_rx=")
+				pos = arch.AppendI64Dec(outBuf, pos, st.udpRx)
+				pos = arch.AppendBytes(outBuf, pos, b" icmp_replies=")
+				pos = arch.AppendI64Dec(outBuf, pos, st.icmpEchoReplies)
+				pos = arch.AppendByte(outBuf, pos, b'\n')
+			}
+			.Ps => {
+				let cur = self.sched.CurrentTask()
+				var tid: I32 = 0i32
+				for tid as I64 < rtos.MAX_TASKS {
+					let st = self.sched.TaskStateOf(tid)
+					if st != .Unused && st != .Terminated {
+						pos = arch.AppendBytes(outBuf, pos, b"pid=")
+						pos = arch.AppendI64Dec(outBuf, pos, tid as I64)
+						if tid == cur {
+							pos = arch.AppendBytes(outBuf, pos, b"*")
+						}
+						pos = arch.AppendBytes(outBuf, pos, b" prio=")
+						pos = arch.AppendU64Dec(outBuf, pos, self.sched.TaskEffectivePriority(tid) as U64)
+						pos = arch.AppendBytes(outBuf, pos, b" state=")
+						pos = arch.AppendBytes(outBuf, pos, TaskStateBytes(st))
+						pos = arch.AppendBytes(outBuf, pos, b" ticks=")
+						pos = arch.AppendU64Dec(outBuf, pos, self.sched.TaskRunTicks(tid))
+						pos = arch.AppendByte(outBuf, pos, b'\n')
+					}
+					tid += 1i32
+				}
+			}
+			.Halt => {
+				try self.Halt()
+				pos = arch.AppendBytes(outBuf, pos, b"lin-os: system halted cleanly\n")
+			}
+			.Help => {
+				pos = arch.AppendBytes(outBuf, pos, b"commands: uname mem ls cat write netstat ps halt help\n")
+			}
+			.Unknown => {
+				return .Err(arch.NewOsError(.Unsupported, "shell: unknown command"))
+			}
+		}
+
+		if pos > 0 {
+			_ = self.console.WriteBytes(outBuf[0..pos])
+		}
+		.Ok(pos)
+	}
+
+	/// Cleanly flushes block storage, masks interrupts, and halts the kernel.
+	pub fun Halt(var self) -> Unit ! arch.OsError {
+		if self.state == .Halted {
+			return .Ok(.())
+		}
+		_ = self.blkDev.Sync()
+		self.irq.trapTable.DisableInterrupts()
+		_ = self.console.WriteLine(b"lin-os: halted.")
+		self.state = .Halted
+		.Ok(.())
+	}
+}

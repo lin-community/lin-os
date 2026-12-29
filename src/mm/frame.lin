@@ -1,0 +1,289 @@
+//! Zero-GC physical 4 KiB frame bitmap allocator (`@file:NoGC`, Layer 1).
+@file:NoGC
+
+import lin_os.arch
+
+/// Hardware page / physical frame size in bytes (4 KiB).
+pub const PAGE_SIZE: U64 = 4096u64
+
+/// Bit shift corresponding to `PAGE_SIZE` (`1 << 12 = 4096`).
+pub const PAGE_SHIFT: U64 = 12u64
+
+/// Maximum number of physical 4 KiB frames tracked by the static bitmap (4096 frames = 16 MiB).
+pub const MAX_PHYS_FRAMES: I64 = 4096
+
+/// Number of 64-bit bitmap words (`4096 / 64 = 64`).
+const BITMAP_WORDS: I64 = 64
+
+/// Deterministic zero-GC physical frame bitmap allocator (`1` = allocated/reserved, `0` = free).
+pub struct FrameAllocator {
+	basePhysAddr: U64
+	totalFrames: I64
+	freeFrames: I64
+	nextHint: I64
+	bitmap: Array[U64, 64]
+	pub allocCount: U64
+	pub freeCount: U64
+}
+
+def FrameAllocator {
+	/// Initializes a `FrameAllocator` managing `totalFrames` contiguous 4 KiB frames starting at `basePhysAddr`.
+	pub fun New(basePhysAddr: U64, totalFrames: I64) -> FrameAllocator ! arch.OsError {
+		if (basePhysAddr & PAGE_SIZE - 1u64) != 0u64 {
+			return .Err(arch.NewOsError(.AlignmentFault, "lin-os.mm: physical base address not 4 KiB aligned"))
+		}
+		if totalFrames <= 0 || totalFrames > MAX_PHYS_FRAMES {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: frame count out of range [1, 4096]"))
+		}
+		let totalBytes = totalFrames as U64 * PAGE_SIZE
+		if basePhysAddr > 0xFFFF_FFFF_FFFF_FFFFu64 - totalBytes {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: physical address range overflow"))
+		}
+		var bm: Array[U64, 64] = Array.Zero()
+		// Mark frames beyond totalFrames as reserved so scans never leak past the end.
+		var i = totalFrames
+		for i < MAX_PHYS_FRAMES {
+			let w = i / 64
+			let b = (i % 64) as U64
+			bm[w] = bm[w] | (1u64 << b)
+			i += 1
+		}
+		.Ok(FrameAllocator{
+			basePhysAddr: basePhysAddr
+			totalFrames: totalFrames
+			freeFrames: totalFrames
+			nextHint: 0
+			bitmap: bm
+			allocCount: 0u64
+			freeCount: 0u64
+		})
+	}
+
+	/// Constructs a `FrameAllocator` from a validated `arch.BootInfo`, automatically marking
+	/// non-usable regions (such as `.KernelImage` and `.Reserved`) as allocated.
+	pub fun FromBootInfo(boot: arch.BootInfo) -> FrameAllocator ! arch.OsError {
+		try boot.Validate()
+		let base = boot.LowestRamBase()
+		if (base & PAGE_SIZE - 1u64) != 0u64 {
+			return .Err(arch.NewOsError(.AlignmentFault, "lin-os.mm: boot RAM base not 4 KiB aligned"))
+		}
+		var maxEnd: U64 = base
+		var i: I64 = 0
+		for i < boot.memRegionCount {
+			let r = boot.memRegions[i]
+			if r.kind == .Usable || r.kind == .KernelImage {
+				let endAddr = r.baseAddr + r.length
+				if endAddr > maxEnd {
+					maxEnd = endAddr
+				}
+			}
+			i += 1
+		}
+		let spanBytes = maxEnd - base
+		var frames = (spanBytes / PAGE_SIZE) as I64
+		if frames > MAX_PHYS_FRAMES {
+			frames = MAX_PHYS_FRAMES
+		}
+		if frames <= 0 {
+			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: boot RAM smaller than one 4 KiB frame"))
+		}
+		var fa = try FrameAllocator.New(base, frames)
+		// Start with all frames marked reserved, then mark only `.Usable` frames as free.
+		var f: I64 = 0
+		for f < frames {
+			let w = f / 64
+			let b = (f % 64) as U64
+			fa.bitmap[w] = fa.bitmap[w] | (1u64 << b)
+			f += 1
+		}
+		fa.freeFrames = 0
+
+		i = 0
+		for i < boot.memRegionCount {
+			let r = boot.memRegions[i]
+			if r.kind == .Usable {
+				let alignedStart = r.baseAddr + PAGE_SIZE - 1u64 & ~(PAGE_SIZE - 1u64)
+				let alignedEnd = r.baseAddr + r.length & ~(PAGE_SIZE - 1u64)
+				var cur = alignedStart
+				for cur < alignedEnd {
+					if cur >= base {
+						let idx = ((cur - base) / PAGE_SIZE) as I64
+						if idx >= 0 && idx < frames {
+							let w = idx / 64
+							let b = (idx % 64) as U64
+							if (fa.bitmap[w] & (1u64 << b)) != 0u64 {
+								fa.bitmap[w] = fa.bitmap[w] & ~(1u64 << b)
+								fa.freeFrames += 1
+							}
+						}
+					}
+					cur += PAGE_SIZE
+				}
+			}
+			i += 1
+		}
+		if fa.freeFrames <= 0 {
+			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: no aligned usable 4 KiB frames available"))
+		}
+		.Ok(fa)
+	}
+
+	/// Marks all frames overlapping `[physAddr, physAddr + byteLen)` as reserved (allocated).
+	pub fun ReserveRange(var self, physAddr: U64, byteLen: U64) -> Unit ! arch.OsError {
+		if byteLen == 0u64 {
+			return .Ok(.())
+		}
+		if physAddr > 0xFFFF_FFFF_FFFF_FFFFu64 - byteLen {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: reserve range overflow"))
+		}
+		let start = physAddr & ~(PAGE_SIZE - 1u64)
+		let endAddr = physAddr + byteLen + PAGE_SIZE - 1u64 & ~(PAGE_SIZE - 1u64)
+		var cur = start
+		for cur < endAddr {
+			if cur >= self.basePhysAddr {
+				let idx = ((cur - self.basePhysAddr) / PAGE_SIZE) as I64
+				if idx >= 0 && idx < self.totalFrames {
+					let w = idx / 64
+					let b = (idx % 64) as U64
+					if (self.bitmap[w] & (1u64 << b)) == 0u64 {
+						self.bitmap[w] = self.bitmap[w] | (1u64 << b)
+						self.freeFrames -= 1
+					}
+				}
+			}
+			cur += PAGE_SIZE
+		}
+		.Ok(.())
+	}
+
+	/// Allocates a single 4 KiB physical frame and returns its physical base address.
+	pub fun AllocFrame(var self) -> U64 ! arch.OsError {
+		if self.freeFrames <= 0 {
+			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: physical frame allocator exhausted"))
+		}
+		let wordCount = (self.totalFrames + 63) / 64
+		let startWord = self.nextHint / 64 % wordCount
+		var step: I64 = 0
+		for step < wordCount {
+			let w = (startWord + step) % wordCount
+			let bits = self.bitmap[w]
+			if bits != 0xFFFF_FFFF_FFFF_FFFFu64 {
+				var bit: I64 = 0
+				for bit < 64 {
+					let mask = 1u64 << (bit as U64)
+					if (bits & mask) == 0u64 {
+						let frameIdx = w * 64 + bit
+						if frameIdx < self.totalFrames {
+							self.bitmap[w] = bits | mask
+							self.freeFrames -= 1
+							self.allocCount += 1u64
+							self.nextHint = (frameIdx + 1) % self.totalFrames
+							return .Ok(self.basePhysAddr + frameIdx as U64 * PAGE_SIZE)
+						}
+					}
+					bit += 1
+				}
+			}
+			step += 1
+		}
+		.Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: no free physical frame found"))
+	}
+
+	/// Allocates `count` contiguous 4 KiB physical frames and returns the base physical address.
+	pub fun AllocContiguous(var self, count: I64) -> U64 ! arch.OsError {
+		if count <= 0 || count > self.freeFrames {
+			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: insufficient contiguous physical frames"))
+		}
+		var runStart: I64 = 0
+		var runLen: I64 = 0
+		var idx: I64 = 0
+		for idx < self.totalFrames {
+			let w = idx / 64
+			let b = (idx % 64) as U64
+			if (self.bitmap[w] & (1u64 << b)) == 0u64 {
+				if runLen == 0 {
+					runStart = idx
+				}
+				runLen += 1
+				if runLen == count {
+					var k: I64 = 0
+					for k < count {
+						let f = runStart + k
+						self.bitmap[f / 64] = self.bitmap[f / 64] | (1u64 << ((f % 64) as U64))
+						k += 1
+					}
+					self.freeFrames -= count
+					self.allocCount += count as U64
+					self.nextHint = (runStart + count) % self.totalFrames
+					return .Ok(self.basePhysAddr + runStart as U64 * PAGE_SIZE)
+				}
+			} else {
+				runLen = 0
+			}
+			idx += 1
+		}
+		.Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: fragmented physical memory cannot satisfy contiguous request"))
+	}
+
+	/// Frees a previously allocated 4 KiB physical frame (rejects unaligned, out-of-range, or double-free).
+	pub fun FreeFrame(var self, physAddr: U64) -> Unit ! arch.OsError {
+		if (physAddr & PAGE_SIZE - 1u64) != 0u64 {
+			return .Err(arch.NewOsError(.AlignmentFault, "lin-os.mm: free physical address not 4 KiB aligned"))
+		}
+		if physAddr < self.basePhysAddr {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: physical address below managed base"))
+		}
+		let idx = ((physAddr - self.basePhysAddr) / PAGE_SIZE) as I64
+		if idx < 0 || idx >= self.totalFrames {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: physical frame index out of range"))
+		}
+		let w = idx / 64
+		let mask = 1u64 << ((idx % 64) as U64)
+		if (self.bitmap[w] & mask) == 0u64 {
+			return .Err(arch.NewOsError(.InvalidState, "lin-os.mm: double free of physical frame"))
+		}
+		self.bitmap[w] = self.bitmap[w] & ~mask
+		self.freeFrames += 1
+		self.freeCount += 1u64
+		if idx < self.nextHint {
+			self.nextHint = idx
+		}
+		.Ok(.())
+	}
+
+	/// Returns `true` if `physAddr` is a valid, currently allocated 4 KiB frame.
+	pub fun IsAllocated(self, physAddr: U64) -> Bool {
+		if (physAddr & PAGE_SIZE - 1u64) != 0u64 || physAddr < self.basePhysAddr {
+			return false
+		}
+		let idx = ((physAddr - self.basePhysAddr) / PAGE_SIZE) as I64
+		if idx < 0 || idx >= self.totalFrames {
+			return false
+		}
+		(self.bitmap[idx / 64] & (1u64 << ((idx % 64) as U64))) != 0u64
+	}
+
+	pub fun BasePhysAddr(self) -> U64 {
+		self.basePhysAddr
+	}
+
+	pub fun TotalFrames(self) -> I64 {
+		self.totalFrames
+	}
+
+	pub fun FreeFrames(self) -> I64 {
+		self.freeFrames
+	}
+
+	pub fun UsedFrames(self) -> I64 {
+		self.totalFrames - self.freeFrames
+	}
+
+	pub fun TotalBytes(self) -> U64 {
+		self.totalFrames as U64 * PAGE_SIZE
+	}
+
+	pub fun FreeBytes(self) -> U64 {
+		self.freeFrames as U64 * PAGE_SIZE
+	}
+}
