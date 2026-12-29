@@ -23,18 +23,18 @@ pub const VEC_PAGE_FAULT: U32 = os_arch.VEC_PAGE_FAULT
 pub const VEC_TIMER_IRQ: U32 = os_arch.VEC_TIMER_IRQ
 pub const VEC_SYSCALL: U32 = os_arch.VEC_SYSCALL
 
-pub type OsErrorKind = os_arch.OsErrorKind
-pub type OsError = os_arch.OsError
-pub type ArchKind = os_arch.ArchKind
-pub type BootProtocol = os_arch.BootProtocol
-pub type MemoryRegionKind = os_arch.MemoryRegionKind
-pub type MemoryMapEntry = os_arch.MemoryMapEntry
-pub type FramebufferInfo = os_arch.FramebufferInfo
-pub type SerialDesc = os_arch.SerialDesc
-pub type BootInfo = os_arch.BootInfo
-pub type TrapKind = os_arch.TrapKind
-pub type TrapFrame = os_arch.TrapFrame
-pub type TrapTable = os_arch.TrapTable
+pub alias OsErrorKind = os_arch.OsErrorKind
+pub alias OsError = os_arch.OsError
+pub alias ArchKind = os_arch.ArchKind
+pub alias BootProtocol = os_arch.BootProtocol
+pub alias MemoryRegionKind = os_arch.MemoryRegionKind
+pub alias MemoryMapEntry = os_arch.MemoryMapEntry
+pub alias FramebufferInfo = os_arch.FramebufferInfo
+pub alias SerialDesc = os_arch.SerialDesc
+pub alias BootInfo = os_arch.BootInfo
+pub alias TrapKind = os_arch.TrapKind
+pub alias TrapFrame = os_arch.TrapFrame
+pub alias TrapTable = os_arch.TrapTable
 
 pub fun NewOsError(kind: OsErrorKind, message: String) -> OsError {
 	os_arch.NewOsError(kind, message)
@@ -50,15 +50,15 @@ pub const PTE_EXEC: U64 = os_mm.PTE_EXEC
 pub const PTE_USER: U64 = os_mm.PTE_USER
 pub const PTE_GUARD: U64 = os_mm.PTE_GUARD
 
-pub type FrameAllocator = os_mm.FrameAllocator
-pub type PageTableMode = os_mm.PageTableMode
-pub type AccessKind = os_mm.AccessKind
-pub type PageFlags = os_mm.PageFlags
-pub type TranslationResult = os_mm.TranslationResult
-pub type PageTable = os_mm.PageTable
-pub type BumpAllocator = os_mm.BumpAllocator
-pub type SlabHandle = os_mm.SlabHandle
-pub type KernelSlab = os_mm.KernelSlab
+pub alias FrameAllocator = os_mm.FrameAllocator
+pub alias PageTableMode = os_mm.PageTableMode
+pub alias AccessKind = os_mm.AccessKind
+pub alias PageFlags = os_mm.PageFlags
+pub alias TranslationResult = os_mm.TranslationResult
+pub alias PageTable = os_mm.PageTable
+pub alias BumpAllocator = os_mm.BumpAllocator
+pub alias SlabHandle = os_mm.SlabHandle
+pub alias KernelSlab = os_mm.KernelSlab
 
 // --- Layer 2: drivers ---
 pub const UART_RING_CAP: I64 = os_drivers.UART_RING_CAP
@@ -67,15 +67,15 @@ pub const KERNEL_DISK_BYTES: I64 = os_drivers.KERNEL_DISK_BYTES
 pub const NIC_RING_CAP: I64 = os_drivers.NIC_RING_CAP
 pub const VIRTIO_NET_HDR_LEN: I64 = os_drivers.VIRTIO_NET_HDR_LEN
 
-pub type UartConsole = os_drivers.UartConsole
-pub type RamBlockDevice = os_drivers.RamBlockDevice
-pub type VirtioBlkDriver = os_drivers.VirtioBlkDriver
-pub type BlockDriverKind = os_drivers.BlockDriverKind
-pub type KernelBlockDevice = os_drivers.KernelBlockDevice
-pub type LoopbackNicDriver = os_drivers.LoopbackNicDriver
-pub type VirtioNetDriver = os_drivers.VirtioNetDriver
-pub type NetDriverKind = os_drivers.NetDriverKind
-pub type KernelNetDevice = os_drivers.KernelNetDevice
+pub alias UartConsole = os_drivers.UartConsole
+pub alias RamBlockDevice = os_drivers.RamBlockDevice
+pub alias VirtioBlkDriver = os_drivers.VirtioBlkDriver
+pub alias BlockDriverKind = os_drivers.BlockDriverKind
+pub alias KernelBlockDevice = os_drivers.KernelBlockDevice
+pub alias LoopbackNicDriver = os_drivers.LoopbackNicDriver
+pub alias VirtioNetDriver = os_drivers.VirtioNetDriver
+pub alias NetDriverKind = os_drivers.NetDriverKind
+pub alias KernelNetDevice = os_drivers.KernelNetDevice
 
 // --- Layer 3: vfs ---
 pub const MAX_PATH_LEN: I64 = os_vfs.MAX_PATH_LEN
@@ -90,30 +90,30 @@ pub const O_CREAT: U32 = os_vfs.O_CREAT
 pub const O_TRUNC: U32 = os_vfs.O_TRUNC
 pub const O_APPEND: U32 = os_vfs.O_APPEND
 
-pub type NormalizedPath = os_vfs.NormalizedPath
-pub type FdCaps = os_vfs.FdCaps
-pub type VfsTargetKind = os_vfs.VfsTargetKind
-pub type VfsSnapshot = os_vfs.VfsSnapshot
-pub type VfsStat = os_vfs.VfsStat
-pub type VfsRouter = os_vfs.VfsRouter
+pub alias NormalizedPath = os_vfs.NormalizedPath
+pub alias FdCaps = os_vfs.FdCaps
+pub alias VfsTargetKind = os_vfs.VfsTargetKind
+pub alias VfsSnapshot = os_vfs.VfsSnapshot
+pub alias VfsStat = os_vfs.VfsStat
+pub alias VfsRouter = os_vfs.VfsRouter
 
 pub fun NormalizePath(raw: Slice[U8]) -> NormalizedPath ! OsError {
 	os_vfs.NormalizePath(raw)
 }
 
 // --- Layer 4: kernel ---
-pub type KernelState = os_kernel.KernelState
-pub type KernelConfig = os_kernel.KernelConfig
-pub type LinKernel = os_kernel.LinKernel
-pub type SyscallNum = os_kernel.SyscallNum
-pub type SyscallResult = os_kernel.SyscallResult
-pub type NetRecvResult = os_kernel.NetRecvResult
-pub type SyscallStats = os_kernel.SyscallStats
-pub type ShellCmdKind = os_kernel.ShellCmdKind
-pub type ParsedShellCmd = os_kernel.ParsedShellCmd
-pub type KernelIrqController = os_kernel.KernelIrqController
-pub type KernelSystemClock = os_kernel.KernelSystemClock
-pub type KernelContextHook = os_kernel.KernelContextHook
+pub alias KernelState = os_kernel.KernelState
+pub alias KernelConfig = os_kernel.KernelConfig
+pub alias LinKernel = os_kernel.LinKernel
+pub alias SyscallNum = os_kernel.SyscallNum
+pub alias SyscallResult = os_kernel.SyscallResult
+pub alias NetRecvResult = os_kernel.NetRecvResult
+pub alias SyscallStats = os_kernel.SyscallStats
+pub alias ShellCmdKind = os_kernel.ShellCmdKind
+pub alias ParsedShellCmd = os_kernel.ParsedShellCmd
+pub alias KernelIrqController = os_kernel.KernelIrqController
+pub alias KernelSystemClock = os_kernel.KernelSystemClock
+pub alias KernelContextHook = os_kernel.KernelContextHook
 
 pub fun ParseShellLine(line: Slice[U8]) -> ParsedShellCmd {
 	os_kernel.ParseShellLine(line)
