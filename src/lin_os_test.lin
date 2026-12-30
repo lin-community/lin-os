@@ -316,7 +316,7 @@ fun TestEndToEndKernelBootSyscallsNetSchedShellHalt(t: ^testing.Test) {
 	// 1. Verify UART boot banner and kernel guard page trap.
 	let uartOut: Array[U8, 256] = Array.Zero()
 	let bannerLen = (*kBox).console.DrainTx(uartOut.AsSlice())
-	t.Assert(ContainsBytes(uartOut.AsSlice()[0..bannerLen], b"lin-os 0.1.1 booting"))
+	t.Assert(ContainsBytes(uartOut.AsSlice()[0..bannerLen], b"lin-os 0.1.2 booting"))
 
 	let guardVa = cfg.bootInfo.kernelVirtBase + 2u64 * mm.PAGE_SIZE
 	match (*kBox).CheckVirtualAccess(guardVa, .Write, false) {
@@ -399,7 +399,7 @@ fun TestEndToEndKernelBootSyscallsNetSchedShellHalt(t: ^testing.Test) {
 	let shOut: Array[U8, 512] = Array.Zero()
 
 	let nUname = ExpectOk((*kBox).ExecShell(b"uname", shOut.AsSlice()))
-	t.Assert(ContainsBytes(shOut.AsSlice()[0..nUname], b"lin-os 0.1.1 (aarch64)"))
+	t.Assert(ContainsBytes(shOut.AsSlice()[0..nUname], b"lin-os 0.1.2 (aarch64)"))
 
 	let nMem = ExpectOk((*kBox).ExecShell(b"mem", shOut.AsSlice()))
 	t.Assert(ContainsBytes(shOut.AsSlice()[0..nMem], b"frames: free="))

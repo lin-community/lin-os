@@ -8,10 +8,9 @@
 //! - Layer 4 (kernel):  `lin_os.kernel`  (`src/kernel/{syscall,shell,kernel}.lin`)
 //! - Layer 5 (facade):  `lin_os`         (`src/lin_os.lin`)
 //!
-//! WORKAROUND(lin): `Lin 0.22.0-rc.1` rejects `pub import lin_os.*` with `SEM031` because
-//! `package.name = "lin-os"` contains a hyphen while import paths use `lin_os`; using
-//! `0.22.0-rc.1` unified zero-wrapper `pub alias` (same `AliasMeta` canonical identity erasure)
-//! for types, constants, and functions preserves 100% zero-wrapper re-export semantics.
+//! WORKAROUND(lin): `SEM031` is fixed in `0.22.0-rc.2` (native `pub import lin_os.*` builds & passes
+//! 7/7 tests + `--race`), but `lin semver-check` currently reports 81 false `SV022` breaking
+//! errors when migrating `pub alias` -> `pub import`; keep `pub alias` until `semver-check` aligns.
 @file:NoGC
 
 import lin_os.arch as os_arch

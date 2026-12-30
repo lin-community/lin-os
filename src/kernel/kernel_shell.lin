@@ -39,7 +39,7 @@ fun ExecKernelShell(k: ^LinKernel, cmdLine: Slice[U8], outBuf: Slice[U8]) -> I64
 	match parsed.kind {
 		.Empty => return .Ok(0)
 		.Uname => {
-			pos = arch.AppendBytes(outBuf, pos, b"lin-os 0.1.1 (")
+			pos = arch.AppendBytes(outBuf, pos, b"lin-os 0.1.2 (")
 			pos = arch.AppendBytes(outBuf, pos, ArchNameBytes(k.bootInfo.arch))
 			pos = arch.AppendBytes(outBuf, pos, b") pure-lin-microkernel\n")
 		}
