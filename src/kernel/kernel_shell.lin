@@ -1,0 +1,196 @@
+//! Zero-GC interactive shell command execution helpers for `LinKernel`.
+@file:NoGC
+
+import fs_bare
+import lin_os.arch
+import lin_os.vfs
+import rtos
+
+fun ArchNameBytes(a: arch.ArchKind) -> Slice[U8] {
+	match a {
+		.X86_64 => b"x86_64"
+		.Aarch64 => b"aarch64"
+		.Riscv64 => b"riscv64"
+	}
+}
+
+fun TaskStateBytes(st: rtos.TaskState) -> Slice[U8] {
+	match st {
+		.Unused => b"unused"
+		.Ready => b"ready"
+		.Running => b"running"
+		.BlockedSleep => b"sleep"
+		.BlockedMutex => b"mutex"
+		.BlockedSem => b"sem"
+		.BlockedQueueSend => b"qsend"
+		.BlockedQueueRecv => b"qrecv"
+		.BlockedEvent => b"event"
+		.Suspended => b"susp"
+		.Terminated => b"term"
+	}
+}
+
+/// Executes an interactive shell command (`uname`, `mem`, `ls`, `cat`, `write`, `netstat`, `ps`, `halt`, `help`),
+/// writing human-readable ASCII output into `outBuf` and mirroring it to the UART console.
+fun ExecKernelShell(k: ^LinKernel, cmdLine: Slice[U8], outBuf: Slice[U8]) -> I64 ! arch.OsError {
+	let parsed = ParseShellLine(cmdLine)
+	var pos: I64 = 0
+
+	match parsed.kind {
+		.Empty => return .Ok(0)
+		.Uname => {
+			pos = arch.AppendBytes(outBuf, pos, b"lin-os 0.1.0 (")
+			pos = arch.AppendBytes(outBuf, pos, ArchNameBytes(k.bootInfo.arch))
+			pos = arch.AppendBytes(outBuf, pos, b") pure-lin-microkernel\n")
+		}
+		.Mem => {
+			pos = arch.AppendBytes(outBuf, pos, b"frames: free=")
+			pos = arch.AppendI64Dec(outBuf, pos, k.frames.FreeFrames())
+			pos = arch.AppendBytes(outBuf, pos, b"/")
+			pos = arch.AppendI64Dec(outBuf, pos, k.frames.TotalFrames())
+			pos = arch.AppendBytes(outBuf, pos, b" (")
+			pos = arch.AppendU64Dec(outBuf, pos, k.frames.FreeBytes())
+			pos = arch.AppendBytes(outBuf, pos, b" B free)\npages: mapped=")
+			pos = arch.AppendI64Dec(outBuf, pos, k.pageTable.MappedPageCount())
+			pos = arch.AppendBytes(outBuf, pos, b" guard=")
+			pos = arch.AppendI64Dec(outBuf, pos, k.pageTable.GuardPageCount())
+			pos = arch.AppendBytes(outBuf, pos, b" tlb_flushes=")
+			pos = arch.AppendU64Dec(outBuf, pos, k.pageTable.TlbFlushes())
+			pos = arch.AppendBytes(outBuf, pos, b"\nslab: used=")
+			pos = arch.AppendI64Dec(outBuf, pos, k.slab.UsedBytes())
+			pos = arch.AppendBytes(outBuf, pos, b"/")
+			pos = arch.AppendI64Dec(outBuf, pos, k.slab.TotalBytes())
+			pos = arch.AppendBytes(outBuf, pos, b" B bump=")
+			pos = arch.AppendI64Dec(outBuf, pos, k.bump.UsedBytes())
+			pos = arch.AppendBytes(outBuf, pos, b" B\n")
+		}
+		.Ls => {
+			let targetPath = if parsed.arg1End > parsed.arg1Start {
+				cmdLine[parsed.arg1Start..parsed.arg1End]
+			} else {
+				b"/"
+			}
+			let entries: Array[fs_bare.DirEntryInfo, 32] = Array.Zero()
+			let count = try k.vfs.ListDir(targetPath, entries.AsSlice())
+			var i: I64 = 0
+			for i < count {
+				let ent = entries[i]
+				let nLen = ent.nameLen as I64
+				pos = arch.AppendBytes(outBuf, pos, ent.name.AsSlice()[0..nLen])
+				if ent.kind == .Dir {
+					pos = arch.AppendByte(outBuf, pos, b'/')
+				}
+				pos = arch.AppendByte(outBuf, pos, b'\n')
+				i += 1
+			}
+		}
+		.Cat => {
+			if parsed.arg1End <= parsed.arg1Start {
+				return .Err(arch.NewOsError(.InvalidInput, "shell: cat requires <path>"))
+			}
+			let path = cmdLine[parsed.arg1Start..parsed.arg1End]
+			let fd = try k.SysOpen(path, vfs.O_RDONLY)
+			let scratch: Array[U8, 512] = Array.Zero()
+			var done = false
+			for !done {
+				match k.SysRead(fd, scratch.AsSlice()) {
+					.Ok(n) => {
+						if n <= 0 {
+							done = true
+						} else {
+							pos = arch.AppendBytes(outBuf, pos, scratch.AsSlice()[0..n])
+							if pos >= outBuf.Len() {
+								done = true
+							}
+						}
+					}
+					.Err(e) => {
+						_ = k.SysClose(fd)
+						return .Err(e)
+					}
+				}
+			}
+			try k.SysClose(fd)
+		}
+		.Write => {
+			if parsed.arg1End <= parsed.arg1Start {
+				return .Err(arch.NewOsError(.InvalidInput, "shell: write requires <path> <text>"))
+			}
+			let path = cmdLine[parsed.arg1Start..parsed.arg1End]
+			let body = if parsed.arg2End > parsed.arg2Start {
+				cmdLine[parsed.arg2Start..parsed.arg2End]
+			} else {
+				b""
+			}
+			let fd = try k.SysOpen(path, vfs.O_WRONLY | vfs.O_CREAT | vfs.O_TRUNC)
+			let written = match k.SysWrite(fd, body) {
+				.Ok(n) => n
+				.Err(e) => {
+					_ = k.SysClose(fd)
+					return .Err(e)
+				}
+			}
+			try k.SysClose(fd)
+			pos = arch.AppendBytes(outBuf, pos, b"wrote ")
+			pos = arch.AppendI64Dec(outBuf, pos, written)
+			pos = arch.AppendBytes(outBuf, pos, b" bytes to ")
+			pos = arch.AppendBytes(outBuf, pos, path)
+			pos = arch.AppendByte(outBuf, pos, b'\n')
+		}
+		.Netstat => {
+			let st = k.netStack.Stats()
+			pos = arch.AppendBytes(outBuf, pos, b"ip=")
+			pos = arch.AppendIpv4(outBuf, pos, k.netStack.Ipv4Addr())
+			pos = arch.AppendBytes(outBuf, pos, b" mac=")
+			pos = arch.AppendMac(outBuf, pos, k.netStack.MacAddr())
+			pos = arch.AppendBytes(outBuf, pos, b"\nrx_frames=")
+			pos = arch.AppendI64Dec(outBuf, pos, st.rxFrames)
+			pos = arch.AppendBytes(outBuf, pos, b" tx_frames=")
+			pos = arch.AppendI64Dec(outBuf, pos, st.txFrames)
+			pos = arch.AppendBytes(outBuf, pos, b" udp_tx=")
+			pos = arch.AppendI64Dec(outBuf, pos, st.udpTx)
+			pos = arch.AppendBytes(outBuf, pos, b" udp_rx=")
+			pos = arch.AppendI64Dec(outBuf, pos, st.udpRx)
+			pos = arch.AppendBytes(outBuf, pos, b" icmp_replies=")
+			pos = arch.AppendI64Dec(outBuf, pos, st.icmpEchoReplies)
+			pos = arch.AppendByte(outBuf, pos, b'\n')
+		}
+		.Ps => {
+			let cur = k.sched.CurrentTask()
+			var tid: I32 = 0i32
+			for tid as I64 < rtos.MAX_TASKS {
+				let st = k.sched.TaskStateOf(tid)
+				if st != .Unused && st != .Terminated {
+					pos = arch.AppendBytes(outBuf, pos, b"pid=")
+					pos = arch.AppendI64Dec(outBuf, pos, tid as I64)
+					if tid == cur {
+						pos = arch.AppendBytes(outBuf, pos, b"*")
+					}
+					pos = arch.AppendBytes(outBuf, pos, b" prio=")
+					pos = arch.AppendU64Dec(outBuf, pos, k.sched.TaskEffectivePriority(tid) as U64)
+					pos = arch.AppendBytes(outBuf, pos, b" state=")
+					pos = arch.AppendBytes(outBuf, pos, TaskStateBytes(st))
+					pos = arch.AppendBytes(outBuf, pos, b" ticks=")
+					pos = arch.AppendU64Dec(outBuf, pos, k.sched.TaskRunTicks(tid))
+					pos = arch.AppendByte(outBuf, pos, b'\n')
+				}
+				tid += 1i32
+			}
+		}
+		.Halt => {
+			try k.Halt()
+			pos = arch.AppendBytes(outBuf, pos, b"lin-os: system halted cleanly\n")
+		}
+		.Help => {
+			pos = arch.AppendBytes(outBuf, pos, b"commands: uname mem ls cat write netstat ps halt help\n")
+		}
+		.Unknown => {
+			return .Err(arch.NewOsError(.Unsupported, "shell: unknown command"))
+		}
+	}
+
+	if pos > 0 {
+		_ = k.console.WriteBytes(outBuf[0..pos])
+	}
+	.Ok(pos)
+}
