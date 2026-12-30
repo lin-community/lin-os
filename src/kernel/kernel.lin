@@ -145,7 +145,7 @@ def LinKernel {
 
 		// Stage 3: UART console init.
 		var console = drivers.UartConsole.New(config.bootInfo.serial)
-		_ = console.WriteLine(b"lin-os 0.1.0 booting...")
+		_ = console.WriteLine(b"lin-os 0.1.1 booting...")
 
 		// Stage 4: RTOS scheduler init (direct rtos.Kernel reuse).
 		var irq = KernelIrqController.New(traps)
