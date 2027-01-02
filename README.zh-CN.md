@@ -2,9 +2,11 @@
 
 [English](README.md) | 简体中文
 
-采用严格无环 6 层 DAG 架构（零循环导入、零 `unsafe`）的纯 Lin 零 GC 微内核操作系统与 Unikernel 骨架。直接复用 `fs-bare@^0.2.0`（COW 块文件系统）、`net-bare@^0.2.0`（裸机 TCP/IP 协议栈）与 `rtos@^0.2.0`（确定性 O(1) 优先级调度器），零重复实现文件系统、网络协议栈或任务调度器。要求 Lin `>=0.22.0`。
+采用严格无环 6 层 DAG 架构（零循环导入、零 `unsafe`）的纯 Lin 零 GC 微内核操作系统与 Unikernel 骨架。直接复用 `fs-bare@^0.2.0`（锁定 `0.2.1`，COW 块文件系统）、`net-bare@^0.2.0`（锁定 `0.2.1`，裸机 TCP/IP 协议栈）与 `rtos@^0.2.0`（锁定 `0.2.1`，确定性 O(1) 优先级调度器），零重复实现文件系统、网络协议栈或任务调度器。当前版本：**`0.2.1`**（要求 Lin `>=0.22.0`）。
 
-> **验证范围说明**：全部 6 层内核子系统——4 架构引导/陷阱/MMU/SMP 抽象、动态物理帧/可扩展页表/动态 Slab/用户态安全拷贝、能力句柄表、HAL 与 `ShmRing`、挂载 `fs-bare@0.2.0` 与长路径 `TmpFs` 的 VFS、`net-bare@0.2.0` 协议栈、`rtos@0.2.0` 调度器、分域系统调用（`0x00xx..0x60xx`）、PAL-47 契约外壳与 L0 急救 Shell——均已通过本地端到端与故障注入测试（默认、`--opt speed`、`--race`），并以 `0` 警告通过全部 4 架构裸机检查（`x86_64-none`、`aarch64-none`、`riscv64-none`、`loongarch64-none`）。
+> **验证范围与诚实硬件边界声明（软件态 `S-ready`）**：
+> - **已验证（软件态）**：全部 6 层内核子系统——4 架构引导/陷阱/MMU/SMP 抽象、动态物理帧/可扩展页表/动态 Slab/用户态安全拷贝、能力句柄表、HAL 与 `ShmRing`、挂载 `fs-bare@0.2.1` 与长路径 `TmpFs` 的 VFS、`net-bare@0.2.1` 协议栈、`rtos@0.2.1` 调度器（含优先级继承与时间片抢占）、分域系统调用（`0x00xx..0x60xx`）、PAL-47 契约外壳、L0 急救 Shell 与故障隔离测试——均已通过本地端到端与故障注入测试（默认、`--opt speed`、`--race`）、8 并发工作协程 `>= 60 s` 仿真压测与故障注入（`0` 异常错误、`0` 泄漏），并以 `0` 警告通过全部 4 架构裸机检查（`x86_64-none`、`aarch64-none`、`riscv64-none`、`loongarch64-none`）。
+> - **尚未覆盖的真实硬件与长稳边界**：`0.2.1` **尚未**在真实裸机、UEFI 固件或 QEMU 4+1 平台上执行真机引导、硬件中断控制器（APIC/GIC/PLIC/EXTIOI）与硬件 MMU 页表遍历实测，也**尚未**运行 24 小时 `x86_64-linux` 长稳浸泡测试；当前版本诚实定位为**软件态 `S-ready`**。
 
 ## 严格分层无环 6 层 DAG 架构（零循环导入、零 `unsafe`）
 
@@ -47,11 +49,21 @@ Layer 0 (架构层):   lin_os.arch      (src/arch/{error,boot,trap,mmu,smp}.lin)
 
 ```toml
 [dependencies]
-lin_os = { pkg = "lin-community/lin-os", version = "^0.2.0" }
-fs_bare = { pkg = "lin-community/fs-bare", version = "^0.2.0" }
-net_bare = { pkg = "lin-community/net-bare", version = "^0.2.0" }
-rtos = { pkg = "lin-community/rtos", version = "^0.2.0" }
+lin_os = { pkg = "lin-community/lin-os", version = "^0.2.1" }
+fs_bare = { pkg = "lin-community/fs-bare", version = "^0.2.1" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.2.1" }
+rtos = { pkg = "lin-community/rtos", version = "^0.2.1" }
 ```
+
+## 基准测试（`Lin 0.22.0`，`aarch64-macos`，`--opt speed`）
+
+使用 `lin bench --opt speed --time 100ms --samples 3 .` 实测结果：
+
+| 基准项 | 中位数 | 均值 | B/op | allocs/op |
+|---|---:|---:|---:|---:|
+| `BenchOsPageTableMapTranslateUnmap` | `2.4 us` | `2.3 us` | `0 B` | `0` |
+| `BenchOsSyscallDispatch` | `23.1 us` | `23.3 us` | `0 B` | `0` |
+| `BenchOsVfsReadWrite` | `192.1 us` | `191.8 us` | `0 B` | `0` |
 
 ## 跨目标验证
 

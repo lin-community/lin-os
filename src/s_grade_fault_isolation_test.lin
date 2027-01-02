@@ -1,0 +1,364 @@
+//! S-grade golden, negative, and fault-isolation tests for `lin-os` 0.2.1:
+//! - PAL-47 invalid syscall / capability / bounds rejection
+//! - VFS & `TmpFs` path-traversal / byte-quota / inode-exhaustion & recovery
+//! - Scheduler priority inheritance (anti-inversion), runaway-task preemption & fault isolation
+//! - Dynamic MM (`FrameAllocator`, `DynamicSlab`, `KernelSlab`, `BumpAllocator`, `uaccess`) OOM/double-free/bounds recovery
+@file:When(BuildTarget.IS_TEST)
+
+import lin_os.arch
+import lin_os.cap
+import lin_os.drivers
+import lin_os.kernel
+import lin_os.mm
+import lin_os.vfs
+import net_bare
+import rtos
+import std.testing
+
+fun SGradeExpectOk[T, E](res: T ! E) -> T where E: ToString {
+	match res {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+}
+
+fun SGradeExpectErr[T](t: ^testing.Test, res: T ! arch.OsError, expected: arch.OsErrorKind) {
+	match res {
+		.Ok(_) => panic "expected OsError"
+		.Err(e) => t.Equal(e.kind, expected)
+	}
+}
+
+fun BootTestKernel(archKind: arch.ArchKind, ramBase: U64, sliceTicks: U32) -> ^kernel.LinKernel {
+	let blkBox = box drivers.KernelBlockDevice.NewRam()
+	var cfg = kernel.KernelConfig.Default(archKind, ramBase, 512u64 * 1024u64)
+	cfg.timeSliceTicks = sliceTicks
+	let nicBox = box drivers.KernelNetDevice.NewLoopback(cfg.netConfig.mac, net_bare.DEFAULT_MTU, true)
+	box SGradeExpectOk(kernel.LinKernel.Boot(cfg, var *blkBox, *nicBox))
+}
+
+fun DomCall(k: ^kernel.LinKernel, nr: U32, a0: U64, a1: U64, a2: U64, out: Slice[U8]) -> kernel.DomainSyscallResp {
+	k.DispatchDomainSyscall(kernel.DomainSyscallReq.New(nr, a0, a1, a2, 0u64), b"", b"", b"", out)
+}
+
+@Test
+fun TestSGradePal47InvalidSyscallCapabilityAndBoundsRejection(t: ^testing.Test) {
+	let kBox = BootTestKernel(.X86_64, 0x0010_0000u64, 5u32)
+	let out: Array[U8, 128] = Array.Zero()
+	let s = out.AsSlice()
+
+	// 1. Unknown/unimplemented PAL-47 symbols & domain opcodes fail closed with LIN_PAL_ERR_UNSUPPORTED.
+	t.Equal((*kBox).CallPal(47u16, 0u64, 0u64, b"", b"", b"", s).status, kernel.LIN_PAL_ERR_UNSUPPORTED)
+	t.Equal((*kBox).CallPal(0xFFFFu16, 0u64, 0u64, b"", b"", b"", s).status, kernel.LIN_PAL_ERR_UNSUPPORTED)
+	t.Equal((*kBox).CallPal(kernel.PAL_REALLOC, 64u64, 0u64, b"", b"", b"", s).status, kernel.LIN_PAL_ERR_UNSUPPORTED)
+	t.Equal(
+		(*kBox).CallPal(kernel.PAL_FUTEX_WAIT_WAKE, 0u64, 0u64, b"", b"", b"", s).status,
+		kernel.LIN_PAL_ERR_UNSUPPORTED,
+	)
+	t.Equal(DomCall(kBox, 0x00FFu32, 0u64, 0u64, 0u64, s).status, kernel.LIN_PAL_ERR_UNSUPPORTED)
+	t.Equal(DomCall(kBox, 0x40FFu32, 0u64, 0u64, 0u64, s).status, kernel.LIN_PAL_ERR_UNSUPPORTED)
+
+	// 2. PAL-47 bounds, bad-FD, path-traversal, and permission rejections.
+	t.Equal((*kBox).CallPal(kernel.PAL_ALLOC, 0u64, 0u64, b"", b"", b"", s).status, kernel.LIN_PAL_ERR_RANGE)
+	t.Equal((*kBox).CallPal(kernel.PAL_ALLOC, 8192u64, 0u64, b"", b"", b"", s).status, kernel.LIN_PAL_ERR_RANGE)
+	t.Equal(
+		(*kBox).CallPal(kernel.PAL_PROC_GETCWD, 0u64, 0u64, b"", b"", b"", s[0..0]).status,
+		kernel.LIN_PAL_ERR_RANGE,
+	)
+	t.Equal(
+		(*kBox).CallPal(kernel.PAL_FS_OPEN, vfs.O_RDONLY as U64, 0u64, b"/etc/../shadow", b"", b"", s).status,
+		kernel.LIN_PAL_ERR_PERM,
+	)
+	t.Equal((*kBox).CallPal(kernel.PAL_FS_READ, 99u64, 0u64, b"", b"", b"", s).status, kernel.LIN_PAL_ERR_BADF)
+	t.Equal(
+		(*kBox).CallPal(kernel.PAL_FS_CLOSE, vfs.FD_STDIN as U64, 0u64, b"", b"", b"", s).status,
+		kernel.LIN_PAL_ERR_PERM,
+	)
+
+	// 3. Domain 0x40xx capability attenuation/revocation & 0x00xx W^X enforcement.
+	let fileKind = cap.HandleKind.File.Code() as U64
+	t.Equal(
+		DomCall(kBox, kernel.SYS_CAP_INSERT, 0u64, 0x1000u64, cap.CAP_RIGHT_READ as U64, s).status,
+		kernel.LIN_PAL_ERR_INVALID,
+	)
+	t.Equal(DomCall(kBox, kernel.SYS_CAP_INSERT, fileKind, 0x1000u64, 0xFF00u64, s).status, kernel.LIN_PAL_ERR_INVALID)
+	let rootRights = (cap.CAP_RIGHT_READ | cap.CAP_RIGHT_GRANT | cap.CAP_RIGHT_REVOKE) as U64
+	let rootCap = DomCall(kBox, kernel.SYS_CAP_INSERT, fileKind, 0xBEEFu64, rootRights, s)
+	t.Assert(rootCap.IsOk())
+	let escRights = (cap.CAP_RIGHT_READ | cap.CAP_RIGHT_WRITE) as U64
+	t.Equal(
+		DomCall(kBox, kernel.SYS_CAP_GRANT, rootCap.value as U64, 2u64, escRights, s).status,
+		kernel.LIN_PAL_ERR_PERM,
+	)
+	let childCap = DomCall(kBox, kernel.SYS_CAP_GRANT, rootCap.value as U64, 2u64, cap.CAP_RIGHT_READ as U64, s)
+	t.Assert(childCap.IsOk())
+	t.Equal(DomCall(kBox, kernel.SYS_CAP_REVOKE, childCap.value as U64, 0u64, 0u64, s).status, kernel.LIN_PAL_ERR_PERM)
+	t.Assert(DomCall(kBox, kernel.SYS_CAP_REVOKE, rootCap.value as U64, 0u64, 0u64, s).IsOk())
+	let wxBits = (arch.MMU_READ | arch.MMU_WRITE | arch.MMU_EXEC | arch.MMU_USER) as U64
+	t.Equal(
+		DomCall(kBox, kernel.SYS_MEM_MAP, 0x0040_0000u64, 0x0020_0000u64, wxBits, s).status,
+		kernel.LIN_PAL_ERR_PERM,
+	)
+
+	// 4. Kernel remains fully healthy for normal PAL-47 file I/O after all rejected calls.
+	let wFlags = (vfs.O_RDWR | vfs.O_CREAT | vfs.O_TRUNC) as U64
+	let wfd = (*kBox).CallPal(kernel.PAL_FS_OPEN, wFlags, 0u64, b"/pal_ok.txt", b"", b"", s)
+	t.Assert(wfd.IsOk())
+	t.Equal((*kBox).CallPal(kernel.PAL_FS_WRITE, wfd.value as U64, 0u64, b"", b"", b"pal-recovered", s).value, 13)
+	t.Assert((*kBox).CallPal(kernel.PAL_FS_CLOSE, wfd.value as U64, 0u64, b"", b"", b"", s).IsOk())
+	let rfd = (*kBox).CallPal(kernel.PAL_FS_OPEN, vfs.O_RDONLY as U64, 0u64, b"/pal_ok.txt", b"", b"", s)
+	t.Assert(rfd.IsOk())
+	t.Equal(
+		(*kBox).CallPal(kernel.PAL_FS_WRITE, rfd.value as U64, 0u64, b"", b"", b"deny", s).status,
+		kernel.LIN_PAL_ERR_PERM,
+	)
+	t.Equal((*kBox).CallPal(kernel.PAL_FS_READ, rfd.value as U64, 0u64, b"", b"", b"", s).value, 13)
+	t.Assert(arch.BytesEq(s[0..13], b"pal-recovered"))
+	t.Assert((*kBox).CallPal(kernel.PAL_FS_CLOSE, rfd.value as U64, 0u64, b"", b"", b"", s).IsOk())
+
+	SGradeExpectOk((*kBox).Halt())
+	t.Assert(!(*kBox).CallPal(kernel.PAL_PROC_GETPID, 0u64, 0u64, b"", b"", b"", s).IsOk())
+}
+
+@Test
+fun TestSGradeVfsTmpFsTraversalQuotaInodeExhaustionAndRecovery(t: ^testing.Test) {
+	// 1. TmpFs path-traversal, control-byte, NUL-byte, and >512B overflow rejection.
+	let tfs = box SGradeExpectOk(vfs.TmpFs.New(128))
+	let nulPath: Array[U8, 5] = [b'/', b'a', 0u8, b'b', b'c']
+	let ctrlPath: Array[U8, 4] = [b'/', b'x', 0x01u8, b'y']
+	var tooLong: Array[U8, 530] = Array.Zero()
+	tooLong[0] = b'/'
+	var li: I64 = 1
+	for li < 530 {
+		tooLong[li] = b'a'
+		li += 1
+	}
+	SGradeExpectErr(t, (*tfs).WriteFile(b"relative.txt", b"x"), .PathTraversal)
+	SGradeExpectErr(t, (*tfs).WriteFile(b"/a/../b", b"x"), .PathTraversal)
+	SGradeExpectErr(t, (*tfs).WriteFile(nulPath.AsSlice(), b"x"), .PathTraversal)
+	SGradeExpectErr(t, (*tfs).WriteFile(ctrlPath.AsSlice(), b"x"), .PathTraversal)
+	SGradeExpectErr(t, (*tfs).WriteFile(tooLong.AsSlice(), b"x"), .OutOfRange)
+
+	// 2. Byte-quota exhaustion (128 B cap) fails closed without corrupting live files, then recovers after unlink.
+	var block64: Array[U8, 64] = Array.Zero()
+	var bi: I64 = 0
+	for bi < 64 {
+		block64[bi] = b'A' + (bi % 26) as U8
+		bi += 1
+	}
+	t.Equal(SGradeExpectOk((*tfs).WriteFile(b"/q1.bin", block64.AsSlice())), 64)
+	t.Equal(SGradeExpectOk((*tfs).WriteFile(b"/q2.bin", block64.AsSlice())), 64)
+	t.Equal((*tfs).UsedBytes(), 128)
+	SGradeExpectErr(t, (*tfs).WriteFile(b"/q3.bin", b"overflow"), .OutOfMemory)
+	t.Equal((*tfs).UsedBytes(), 128)
+	SGradeExpectOk((*tfs).Unlink(b"/q1.bin"))
+	t.Equal((*tfs).UsedBytes(), 64)
+	t.Equal(SGradeExpectOk((*tfs).WriteFile(b"/q3.bin", b"quota-recovered")), 15)
+	let rd: Array[U8, 64] = Array.Zero()
+	t.Equal(SGradeExpectOk((*tfs).ReadFile(b"/q2.bin", 0, rd.AsSlice())), 64)
+	t.Assert(arch.BytesEq(rd.AsSlice(), block64.AsSlice()))
+	t.Equal(SGradeExpectOk((*tfs).ReadFile(b"/q3.bin", 0, rd.AsSlice())), 15)
+	t.Assert(arch.BytesEq(rd.AsSlice()[0..15], b"quota-recovered"))
+
+	// 3. Inode-table exhaustion (TMPFS_MAX_NODES == 24) and clean recovery via Unlink.
+	let tfs2 = box SGradeExpectOk(vfs.TmpFs.New(1024))
+	var idx: I64 = 0
+	for idx < vfs.TMPFS_MAX_NODES - 1 {
+		var name: Array[U8, 8] = Array.Zero()
+		name[0] = b'/'
+		name[1] = b'n'
+		name[2] = b'a' + (idx / 10) as U8
+		name[3] = b'0' + (idx % 10) as U8
+		_ = SGradeExpectOk((*tfs2).WriteFile(name.AsSlice()[0..4], b"ok"))
+		idx += 1
+	}
+	t.Equal((*tfs2).NodeCount(), vfs.TMPFS_MAX_NODES)
+	SGradeExpectErr(t, (*tfs2).WriteFile(b"/overflow_node", b"x"), .OutOfMemory)
+	SGradeExpectOk((*tfs2).Unlink(b"/na0"))
+	t.Equal((*tfs2).NodeCount(), vfs.TMPFS_MAX_NODES - 1)
+	t.Equal(SGradeExpectOk((*tfs2).WriteFile(b"/reclaimed", b"inode-ok")), 8)
+	t.Equal(SGradeExpectOk((*tfs2).ReadFile(b"/reclaimed", 0, rd.AsSlice())), 8)
+	t.Assert(arch.BytesEq(rd.AsSlice()[0..8], b"inode-ok"))
+	t.Equal(SGradeExpectOk((*tfs2).ReadFile(b"/na1", 0, rd.AsSlice())), 2)
+	t.Assert(arch.BytesEq(rd.AsSlice()[0..2], b"ok"))
+
+	// 4. VfsRouter FD table exhaustion (13 user FDs) + recovery + virtual mount protection.
+	let kBox = BootTestKernel(.Aarch64, 0x4000_0000u64, 5u32)
+	var fds: Array[I32, 13] = Array.Zero()
+	var fi: I64 = 0
+	for fi < 13 {
+		fds[fi] = SGradeExpectOk((*kBox).SysOpen(b"/dev/null", vfs.O_RDWR))
+		fi += 1
+	}
+	SGradeExpectErr(t, (*kBox).SysOpen(b"/dev/null", vfs.O_RDWR), .TooManyOpenFiles)
+	SGradeExpectOk((*kBox).SysClose(fds[0]))
+	let reopened = SGradeExpectOk((*kBox).SysOpen(b"/dev/null", vfs.O_RDWR))
+	t.Equal(reopened, fds[0])
+	SGradeExpectOk((*kBox).SysClose(reopened))
+	fi = 1
+	for fi < 13 {
+		SGradeExpectOk((*kBox).SysClose(fds[fi]))
+		fi += 1
+	}
+	SGradeExpectErr(t, (*kBox).vfs.Unlink(var (*kBox).blkDev, b"/dev"), .PermissionDenied)
+	SGradeExpectOk((*kBox).Halt())
+}
+
+@Test
+fun TestSGradeSchedulerPriorityInversionPreemptionAndFaultIsolation(t: ^testing.Test) {
+	let kBox = BootTestKernel(.Aarch64, 0x4000_0000u64, 3u32)
+
+	// 1. Priority Inheritance prevents priority inversion: low (prio 6) holds mtx, high (prio 2)
+	//    blocks on mtx -> low inherits prio 2 and preempts medium (prio 4) until unlock.
+	let mtx = SGradeExpectOk((*kBox).sched.CreateMutex())
+	SGradeExpectOk((*kBox).sched.SleepTicks((*kBox).clock.nowTicks, 500u64, var (*kBox).irq))
+	_ = SGradeExpectOk((*kBox).Schedule())
+
+	let low = SGradeExpectOk((*kBox).SpawnTask(6u8, 3u32))
+	t.Equal(SGradeExpectOk((*kBox).Schedule()), low)
+	t.Equal(
+		SGradeExpectOk((*kBox).sched.MutexLock(mtx, rtos.WAIT_FOREVER, (*kBox).clock.nowTicks, var (*kBox).irq)),
+		rtos.WaitOutcome.Acquired,
+	)
+	t.Equal((*kBox).sched.MutexOwner(mtx), low)
+	t.Equal((*kBox).sched.TaskEffectivePriority(low), 6u8)
+
+	let med = SGradeExpectOk((*kBox).SpawnTask(4u8, 3u32))
+	let high = SGradeExpectOk((*kBox).SpawnTask(2u8, 3u32))
+	t.Equal(SGradeExpectOk((*kBox).Schedule()), high)
+
+	t.Equal(
+		SGradeExpectOk((*kBox).sched.MutexLock(mtx, rtos.WAIT_FOREVER, (*kBox).clock.nowTicks, var (*kBox).irq)),
+		rtos.WaitOutcome.Blocked,
+	)
+	t.Equal((*kBox).sched.TaskEffectivePriority(low), 2u8)
+	t.Assert((*kBox).sched.MutexInheritCount(mtx) >= 1u64)
+	t.Equal(SGradeExpectOk((*kBox).Schedule()), low)
+	t.Assert((*kBox).CurrentTask() != med)
+
+	SGradeExpectOk((*kBox).sched.MutexUnlock(mtx, var (*kBox).irq))
+	t.Equal((*kBox).sched.TaskEffectivePriority(low), 6u8)
+	t.Equal((*kBox).sched.MutexOwner(mtx), high)
+	t.Equal(SGradeExpectOk((*kBox).Schedule()), high)
+	SGradeExpectOk((*kBox).sched.MutexUnlock(mtx, var (*kBox).irq))
+
+	// 2. Runaway-task time-slice preemption & fault containment without corrupting healthy peer.
+	let runaway = SGradeExpectOk((*kBox).SpawnTask(2u8, 3u32))
+	let healthyCap = SGradeExpectOk((*kBox).handles.Insert(.Shm, 0xA000u64, cap.CAP_RIGHT_READ | cap.CAP_RIGHT_WRITE, high))
+	let runawayCap = SGradeExpectOk((*kBox).handles.Insert(.File, 0xB000u64, cap.CAP_RIGHT_READ, runaway))
+	t.Equal((*kBox).handles.CountForOwner(high), 1)
+	t.Equal((*kBox).handles.CountForOwner(runaway), 1)
+
+	_ = SGradeExpectOk((*kBox).AdvanceTicks(0u64))
+	let firstRunner = (*kBox).CurrentTask()
+	_ = SGradeExpectOk((*kBox).AdvanceTicks(3u64))
+	let secondRunner = (*kBox).CurrentTask()
+	t.Assert(secondRunner != firstRunner)
+	t.Assert(secondRunner == high || secondRunner == runaway)
+	_ = SGradeExpectOk((*kBox).AdvanceTicks(3u64))
+	t.Assert((*kBox).sched.TaskRunTicks(high) > 0u64)
+	t.Assert((*kBox).sched.TaskRunTicks(runaway) > 0u64)
+
+	// Inject faults from runaway (guard-page fault + capability write denial) and isolate via TerminateTask.
+	let guardVa = (*kBox).bootInfo.kernelVirtBase + 2u64 * mm.PAGE_SIZE
+	SGradeExpectErr(t, (*kBox).CheckVirtualAccess(guardVa, .Write, true), .GuardPageFault)
+	SGradeExpectErr(t, (*kBox).handles.CheckRights(runawayCap, .File, cap.CAP_RIGHT_WRITE), .CapDenied)
+	SGradeExpectOk((*kBox).TerminateTask(runaway))
+	t.Equal((*kBox).sched.TaskStateOf(runaway), rtos.TaskState.Unused)
+	t.Equal((*kBox).handles.CountForOwner(runaway), 0)
+	SGradeExpectErr(t, (*kBox).TerminateTask(runaway), .SchedError)
+	SGradeExpectErr(t, (*kBox).TerminateTask(9999i32), .SchedError)
+
+	// Healthy peer retains capability, stays schedulable, and completes IPC intact.
+	t.Equal((*kBox).handles.CountForOwner(high), 1)
+	_ = SGradeExpectOk((*kBox).handles.CheckRights(healthyCap, .Shm, cap.CAP_RIGHT_READ | cap.CAP_RIGHT_WRITE))
+	t.Equal(SGradeExpectOk((*kBox).Schedule()), high)
+	SGradeExpectOk((*kBox).shmRing.PushMessage(b"healthy-isolated"))
+	let ipcBuf: Array[U8, 32] = Array.Zero()
+	let ipcN = SGradeExpectOk((*kBox).shmRing.PopMessage(ipcBuf.AsSlice()))
+	t.Assert(arch.BytesEq(ipcBuf.AsSlice()[0..ipcN], b"healthy-isolated"))
+	SGradeExpectOk((*kBox).TerminateTask(med))
+	SGradeExpectOk((*kBox).TerminateTask(low))
+	SGradeExpectOk((*kBox).Halt())
+}
+
+@Test
+fun TestSGradeDynamicMmOomDoubleFreeAndBoundsGuardRecovery(t: ^testing.Test) {
+	// 1. FrameAllocator OOM, invalid/double-free rejection, contiguous recovery, and dynamic growth.
+	var fa = SGradeExpectOk(mm.FrameAllocator.New(0x3000_0000u64, 4))
+	let f0 = SGradeExpectOk(fa.AllocFrame())
+	let f1 = SGradeExpectOk(fa.AllocFrame())
+	let f2 = SGradeExpectOk(fa.AllocFrame())
+	_ = SGradeExpectOk(fa.AllocFrame())
+	SGradeExpectErr(t, fa.AllocFrame(), .OutOfMemory)
+	SGradeExpectErr(t, fa.FreeFrame(f0 + 7u64), .AlignmentFault)
+	SGradeExpectErr(t, fa.FreeFrame(0x2FFF_F000u64), .OutOfRange)
+	SGradeExpectErr(t, fa.FreeFrame(0x3000_4000u64), .OutOfRange)
+	SGradeExpectOk(fa.FreeFrame(f1))
+	SGradeExpectOk(fa.FreeFrame(f2))
+	SGradeExpectErr(t, fa.FreeFrame(f1), .InvalidState)
+	t.Equal(SGradeExpectOk(fa.AllocContiguous(2)), f1)
+	SGradeExpectOk(fa.AddManagedRegion(0x3000_4000u64, 4))
+	t.Equal(fa.FreeFrames(), 4)
+
+	// 2. DynamicSlab OOM, invalid handle/double-free rejection, reclaim, and re-allocation recovery.
+	var smallFa = SGradeExpectOk(mm.FrameAllocator.New(0x4000_0000u64, 2))
+	var dslab = SGradeExpectOk(mm.DynamicSlab.New(2))
+	SGradeExpectErr(t, dslab.Alloc(var smallFa, 0), .OutOfRange)
+	SGradeExpectErr(t, dslab.Alloc(var smallFa, 4097), .OutOfRange)
+	let p0 = SGradeExpectOk(dslab.Alloc(var smallFa, 4096))
+	let p1 = SGradeExpectOk(dslab.Alloc(var smallFa, 4096))
+	SGradeExpectErr(t, dslab.Alloc(var smallFa, 64), .OutOfMemory)
+	var badAlloc = p0
+	badAlloc.pageIdx = 99i32
+	SGradeExpectErr(t, dslab.Free(badAlloc), .OutOfRange)
+	var wrongClass = p0
+	wrongClass.handle.classId = 0u8
+	SGradeExpectErr(t, dslab.Free(wrongClass), .InvalidInput)
+	SGradeExpectOk(dslab.Free(p0))
+	SGradeExpectErr(t, dslab.Free(p0), .InvalidState)
+	SGradeExpectOk(dslab.Free(p1))
+	t.Equal(SGradeExpectOk(dslab.ReclaimEmptyPages(var smallFa)), 2)
+	t.Equal(dslab.ActivePages(), 0)
+	t.Equal(smallFa.FreeFrames(), 2)
+	let rec64 = SGradeExpectOk(dslab.Alloc(var smallFa, 64))
+	let rec256 = SGradeExpectOk(dslab.Alloc(var smallFa, 256))
+	t.Equal(dslab.LiveObjects(), 2)
+	SGradeExpectOk(dslab.Free(rec64))
+	SGradeExpectOk(dslab.Free(rec256))
+	t.Equal(SGradeExpectOk(dslab.ReclaimEmptyPages(var smallFa)), 2)
+
+	// 3. KernelSlab, BumpAllocator & Sv39 uaccess bounds guards and recovery.
+	var kslab = mm.KernelSlab.New()
+	let sh = SGradeExpectOk(kslab.Alloc(32))
+	SGradeExpectErr(t, kslab.WriteObject(sh, 60, b"12345678"), .OutOfRange)
+	SGradeExpectOk(kslab.Free(sh))
+	let tmp: Array[U8, 8] = Array.Zero()
+	SGradeExpectErr(t, kslab.ReadObject(sh, 0, tmp.AsSlice()), .InvalidState)
+	var bump = mm.BumpAllocator.New()
+	SGradeExpectErr(t, bump.Alloc(16, 3), .InvalidInput)
+	_ = SGradeExpectOk(bump.Alloc(4096, 16))
+	SGradeExpectErr(t, bump.Alloc(1, 1), .OutOfMemory)
+	bump.Reset()
+	t.Equal(bump.RemainingBytes(), mm.BUMP_ARENA_CAP)
+
+	let sv39 = box mm.PageTable.ForArch(.Riscv64)
+	let backing: Array[U8, 4096] = Array.Zero()
+	SGradeExpectOk((*sv39).MapPage(0x0000_0000_0040_0000u64, 0x8010_0000u64, mm.PageFlags.UserRw()))
+	SGradeExpectErr(t, mm.ValidateUserRange(*sv39, mm.USER_ADDR_MAX_SV39, 8, .Read), .InvalidUserPtr)
+	SGradeExpectErr(
+		t,
+		mm.CopyToUser(*sv39, 0x0000_0000_0040_0000u64, 0x8020_0000u64, backing.AsSlice(), b"oob"),
+		.OutOfRange,
+	)
+	t.Equal(
+		SGradeExpectOk(mm.CopyToUser(*sv39, 0x0000_0000_0040_0000u64, 0x8010_0000u64, backing.AsSlice(), b"sv39-ok")),
+		7,
+	)
+	let rdBuf: Array[U8, 7] = Array.Zero()
+	t.Equal(
+		SGradeExpectOk(mm.CopyFromUser(*sv39, 0x0000_0000_0040_0000u64, 0x8010_0000u64, backing.AsSlice(), rdBuf.AsSlice())),
+		7,
+	)
+	t.Assert(arch.BytesEq(rdBuf.AsSlice(), b"sv39-ok"))
+}

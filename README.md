@@ -2,9 +2,11 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin zero-GC microkernel OS and unikernel skeleton built with a strictly acyclic 6-layer DAG architecture (`0` import cycles, `0` `unsafe`). Composes `fs-bare@^0.2.0` (COW block filesystem), `net-bare@^0.2.0` (bare-metal TCP/IP stack), and `rtos@^0.2.0` (deterministic O(1) priority scheduler) with zero duplicated FS, networking, or scheduling logic. Requires Lin `>=0.22.0`.
+Pure-Lin zero-GC microkernel OS and unikernel skeleton built with a strictly acyclic 6-layer DAG architecture (`0` import cycles, `0` `unsafe`). Composes `fs-bare@^0.2.0` (locked `0.2.1`, COW block filesystem), `net-bare@^0.2.0` (locked `0.2.1`, bare-metal TCP/IP stack), and `rtos@^0.2.0` (locked `0.2.1`, deterministic O(1) priority scheduler) with zero duplicated FS, networking, or scheduling logic. Current release: **`0.2.1`** (requires Lin `>=0.22.0`).
 
-> **Verification Scope Note**: All 6 kernel layers—4-arch boot/trap/MMU/SMP descriptors, dynamic frame/page-table/slab/uaccess memory management, capability handles, HAL traits & `ShmRing`, VFS mounting `fs-bare@0.2.0` + long-path `TmpFs`, `net-bare@0.2.0` networking, `rtos@0.2.0` scheduling, domain-grouped syscalls (`0x00xx..0x60xx`), PAL-47 contract shell, and L0 rescue shell—are verified end-to-end offline on native (`default`, `--opt speed`, `--race`) and compile cleanly (`0` warnings) across all 4 bare-metal targets (`x86_64-none`, `aarch64-none`, `riscv64-none`, `loongarch64-none`).
+> **Verification Scope & Honest Hardware Gap Note (Software-State `S-ready`)**:
+> - **Verified (Software-State)**: All 6 kernel layers—4-arch boot/trap/MMU/SMP descriptors, dynamic frame/page-table/slab/uaccess memory management, capability handles, HAL traits & `ShmRing`, VFS mounting `fs-bare@0.2.1` + long-path `TmpFs`, `net-bare@0.2.1` networking, `rtos@0.2.1` scheduling (including priority inheritance & time-slice preemption), domain-grouped syscalls (`0x00xx..0x60xx`), PAL-47 contract shell, L0 rescue shell, and fault-isolation suites—pass end-to-end offline on native (`default`, `--opt speed`, `--race`), pass a `>= 60 s` 8-worker concurrent simulation & fault-injection stress harness (`0` unexpected errors, `0` leaks), and compile cleanly (`0` warnings) across all 4 bare-metal targets (`x86_64-none`, `aarch64-none`, `riscv64-none`, `loongarch64-none`).
+> - **Explicit Unverified Hardware & Soak Gaps**: Real bare-metal / UEFI / QEMU boot, hardware interrupt controller delivery (APIC/GIC/PLIC/EXTIOI), and hardware MMU page-table walk execution across the 4+1 targets have **not** been executed on physical hardware or QEMU in `0.2.1`, and a 24-hour `x86_64-linux` soak test has **not** been run. This release is verified to **software-state `S-ready`** only.
 
 ## Layered Acyclic 6-Layer DAG Architecture (`0` Import Cycles, `0` `unsafe`)
 
@@ -47,11 +49,21 @@ Layer 0 (arch):     lin_os.arch      (src/arch/{error,boot,trap,mmu,smp}.lin)
 
 ```toml
 [dependencies]
-lin_os = { pkg = "lin-community/lin-os", version = "^0.2.0" }
-fs_bare = { pkg = "lin-community/fs-bare", version = "^0.2.0" }
-net_bare = { pkg = "lin-community/net-bare", version = "^0.2.0" }
-rtos = { pkg = "lin-community/rtos", version = "^0.2.0" }
+lin_os = { pkg = "lin-community/lin-os", version = "^0.2.1" }
+fs_bare = { pkg = "lin-community/fs-bare", version = "^0.2.1" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.2.1" }
+rtos = { pkg = "lin-community/rtos", version = "^0.2.1" }
 ```
+
+## Benchmarks (`Lin 0.22.0`, `aarch64-macos`, `--opt speed`)
+
+Measured with `lin bench --opt speed --time 100ms --samples 3 .`:
+
+| Benchmark | Median | Mean | B/op | allocs/op |
+|---|---:|---:|---:|---:|
+| `BenchOsPageTableMapTranslateUnmap` | `2.4 us` | `2.3 us` | `0 B` | `0` |
+| `BenchOsSyscallDispatch` | `23.1 us` | `23.3 us` | `0 B` | `0` |
+| `BenchOsVfsReadWrite` | `192.1 us` | `191.8 us` | `0 B` | `0` |
 
 ## Cross-Target Verification
 

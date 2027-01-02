@@ -1,6 +1,6 @@
 [package]
 name = "lin-os"
-version = "0.2.0"
+version = "0.2.1"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin zero-GC microkernel OS and unikernel skeleton with layered acyclic 6-layer DAG architecture, UEFI/x86_64/AArch64/RISC-V/LoongArch64 boot & trap descriptors, dynamic MMU/frame/slab/uaccess, capability handles, HAL/ShmRing, VFS mounting fs-bare + tmpfs, net-bare networking, rtos scheduling, domain syscalls, PAL-47 contract, and L0 rescue shell."
