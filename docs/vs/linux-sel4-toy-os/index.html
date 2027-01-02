@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>lin-os 0.2.1 vs Linux vs seL4 vs Educational Toy OSes · Lin Programming Language</title>
+  <meta name="description" content="Honest technical comparison of clean-room Apache-2.0 lin-os 0.2.1 for the Lin Programming Language against Linux, seL4, and educational toy OSes across @file:NoGC 6-layer DAG, PAL-47, capability tables, formal proof, and real hardware boot status.">
+  <link rel="canonical" href="https://lin-community.github.io/lin-os/vs/linux-sel4-toy-os/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lin-os/vs/linux-sel4-toy-os/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lin-os/vs/linux-sel4-toy-os/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="lin-os · Lin Programming Language">
+  <meta property="og:title" content="lin-os 0.2.1 vs Linux vs seL4 vs Toy OSes — Honest Kernel Comparison">
+  <meta property="og:description" content="Where clean-room pure-Lin zero-GC lin-os 0.2.1 fits alongside Linux, formally verified seL4, and educational toy kernels, including explicit software-state S-ready hardware gaps.">
+  <meta property="og:url" content="https://lin-community.github.io/lin-os/vs/linux-sel4-toy-os/">
+  <meta property="og:image" content="https://lin-community.github.io/lin-os/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="lin-os 0.2.1 vs Linux vs seL4 vs Toy OSes · Lin Programming Language">
+  <meta name="twitter:description" content="Candid technical comparison of clean-room Apache-2.0 lin-os 0.2.1 (Lin Lang) against Linux, seL4, and toy OSes.">
+  <meta name="twitter:image" content="https://lin-community.github.io/lin-os/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "lin-os 0.2.1 vs Linux vs seL4 vs Educational Toy OSes",
+    "description": "Honest technical comparison of clean-room Apache-2.0 lin-os 0.2.1 for the Lin Programming Language against Linux, seL4, and educational toy OSes.",
+    "url": "https://lin-community.github.io/lin-os/vs/linux-sel4-toy-os/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "lin-os",
+      "softwareVersion": "0.2.1",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/lin-os",
+      "url": "https://lin-community.github.io/lin-os/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/lin-os.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/lin-os.svg" width="30" height="30" alt="">
+        <span class="brand-word">lin-os</span>
+        <span class="brand-ver">v0.2.1</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../guides/clean-room-pal47/">PAL-47 Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></svg>
+          <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">lin-os</a>
+          <span>/</span>
+          <span>Comparison</span>
+        </div>
+
+        <h1>lin-os 0.2.1 vs Linux vs seL4 vs Educational Toy OSes</h1>
+        <p class="subpage-lead">
+          <strong>lin-os 0.2.1</strong> is a clean-room Apache-2.0 pure-Lin zero-GC microkernel and unikernel skeleton for the <strong>Lin Programming Language</strong> (<code>@file:NoGC</code> across all 29 kernel modules, <code>0 unsafe</code>, <code>0</code> import cycles). It does <strong>not</strong> claim to replace Linux or formally verified seL4. This page lays out the exact architectural differences and honest boundaries.
+        </p>
+
+        <div class="gap-banner" role="note">
+          <strong>Explicit Hardware-Gap &amp; Provenance Note:</strong>
+          <code>lin-os@0.2.1</code> is a clean-room Apache-2.0 pure-Lin implementation verified to <strong>software-state (<code>S-ready</code>)</strong> via 4-architecture <code>lin check --bare --target &lt;arch&gt;-none --deny-warnings</code> (<code>x86_64-none</code>, <code>aarch64-none</code>, <code>riscv64-none</code>, <code>loongarch64-none</code>), host-mode unit/fault/race tests, and a <code>63s</code> deterministic multi-worker host simulation. <strong>Real bare-metal / UEFI / QEMU 4+1 boot, hardware interrupt controller delivery (APIC/GIC/PLIC/EXTIOI), real hardware MMU page-table walks, and a 24-hour <code>x86_64-linux</code> soak have NOT yet been executed.</strong>
+        </div>
+
+        <h2>Architecture &amp; Maturity Matrix</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th>lin-os 0.2.1 (Lin Lang)</th>
+                <th>Linux</th>
+                <th>seL4</th>
+                <th>Educational Toy OSes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>License &amp; Provenance</strong></td>
+                <td>Clean-room <strong>Apache-2.0</strong> (100% original pure-Lin codebase).</td>
+                <td>GPL-2.0-only monolithic kernel with 30+ years of contributors.</td>
+                <td>GPL-2.0 / BSD-2-Clause microkernel + Isabelle/HOL proofs.</td>
+                <td>Usually MIT/BSD single-course repos (often single-arch).</td>
+              </tr>
+              <tr>
+                <td><strong>Language &amp; Safety Surface</strong></td>
+                <td>100% pure Lin (<code>@file:NoGC</code>, <code>0 unsafe</code>, <code>0</code> C FFI) in <code>0.2.1</code>.</td>
+                <td>C (with growing Rust driver support); massive unsafe/assembly surface.</td>
+                <td>C + assembly kernel backed by machine-checked functional correctness &amp; binary verification proofs.</td>
+                <td>C, Assembly, or Rust with extensive <code>unsafe</code> MMIO/paging blocks.</td>
+              </tr>
+              <tr>
+                <td><strong>Architecture &amp; Reuse</strong></td>
+                <td>Strict 6-layer acyclic DAG (<code>0</code> import cycles); composes <code>fs-bare@0.2.1</code>, <code>net-bare@0.2.1</code>, and <code>rtos@0.2.1</code> with zero duplication.</td>
+                <td>Monolithic kernel with internal VFS, TCP/IP, schedulers, and thousands of drivers.</td>
+                <td>Minimal capability microkernel; VFS/networking live in user-space servers (e.g. Microkit / CAmkES).</td>
+                <td>Typically ad-hoc single-layer kernel mixing drivers, allocator, and shell.</td>
+              </tr>
+              <tr>
+                <td><strong>Memory &amp; Capability Isolation</strong></td>
+                <td>Coalescing <code>FrameAllocator</code>, 4-level/Sv39 <code>PageTable</code> (default W^X + guard pages), 4-class <code>DynamicSlab</code>, atomic <code>CopyFromUser</code>/<code>CopyToUser</code>, 64-slot <code>HandleTable</code> (<code>R|W|X|GRANT|REVOKE</code>, monotonic attenuation, cascading revoke).</td>
+                <td>Production multi-arch hardware MMU, NUMA, namespaces, cgroups, seccomp, LSMs.</td>
+                <td>Machine-checked capability system, formal confidentiality/integrity proofs, worst-case execution time (WCET) analysis.</td>
+                <td>Basic bump/bitmap allocator and identity-mapped page tables; rarely full capability revocation.</td>
+              </tr>
+              <tr>
+                <td><strong>Syscall / Platform Contract</strong></td>
+                <td>Domain-grouped v2.0 syscalls (<code>0x00xx..0x60xx</code>) + <code>PAL-47</code> contract shell (30 live + 17 returning <code>-38</code>).</td>
+                <td>400+ stable Linux syscalls + full POSIX ABI.</td>
+                <td>Minimal IPC, notification, and capability invocation syscalls.</td>
+                <td>Handful of custom syscalls (typically <code>read</code>/<code>write</code>/<code>exit</code>).</td>
+              </tr>
+              <tr>
+                <td><strong>Real Hardware &amp; Verification</strong></td>
+                <td><strong>Software-state <code>S-ready</code> only</strong>: 4-arch <code>--bare</code> static checks (<code>0w</code>), host tests/race, <code>63s</code> simulation. <strong>No real UEFI/QEMU/hardware boot or APIC/GIC/PLIC/EXTIOI delivery yet.</strong></td>
+                <td>Production-proven across billions of servers, phones, routers, and embedded boards.</td>
+                <td>Production-proven on real ARM/x86/RISC-V hardware in aerospace, defense, and safety-critical systems.</td>
+                <td>Often boots a minimal loop on QEMU x86_64 or RISC-V with UART output.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>Where Linux and seL4 Are Vastly Ahead</h2>
+        <ul>
+          <li><strong>Real Hardware Bring-Up &amp; Drivers</strong>: Linux supports thousands of PCIe, USB, NVMe, GPU, Wi-Fi, and SoC peripherals on physical silicon. seL4 boots on real verified ARM, RISC-V, and x86 hardware platforms with real GIC/PLIC/APIC interrupt delivery and hardware page-table walks. <code>lin-os 0.2.1</code> has <strong>not</strong> yet executed real UEFI/QEMU/hardware boot or real hardware interrupt delivery.</li>
+          <li><strong>Formal Mathematical Verification</strong>: seL4 has machine-checked Isabelle/HOL proofs of functional correctness from abstract spec down to compiled binary. <code>lin-os 0.2.1</code> relies on Lin's static type safety, <code>@file:NoGC</code>, <code>0 unsafe</code>, fault-isolation tests, and host simulation — not formal theorem proving.</li>
+          <li><strong>POSIX &amp; Production Ecosystem</strong>: Linux provides full ELF dynamic linking, containers, eBPF, SMP scalability across hundreds of cores, and decades of 24/7 production soak. <code>lin-os 0.2.1</code> has not yet run a 24-hour <code>x86_64-linux</code> soak.</li>
+        </ul>
+
+        <h2>Where lin-os 0.2.1 Fits Cleanly</h2>
+        <ul>
+          <li><strong>Zero-GC Pure-Lin Systems Foundation</strong>: Proves that an entire 6-layer microkernel skeleton (page tables, coalescing frames, dynamic slab, capability revocation, VFS, TCP/IP composition, and O(1) priority scheduling) compiles cleanly with <code>@file:NoGC</code> and <code>0 unsafe</code> across 4 freestanding <code>--bare</code> architectures.</li>
+          <li><strong>Composable Unikernel &amp; PAL-47 Contract</strong>: Rather than duplicating filesystems or network stacks like typical toy OSes, <code>lin-os</code> directly composes <code>fs-bare@0.2.1</code>, <code>net-bare@0.2.1</code>, and <code>rtos@0.2.1</code> behind clean DIP traits and exposes the 47-symbol <code>PAL-47</code> contract for upper Lin runtimes.</li>
+          <li><strong>Deterministic Host-Testable Kernel Engineering</strong>: Every isolation invariant — W^X enforcement, guard-page faults, atomic fail-closed <code>CopyToUser</code>, capability attenuation/cascading revocation, and <code>512 B</code> <code>TmpFs</code> quotas — is reproducibly testable under <code>lin test --race</code> and zero-allocation benchmarks (<code>2.4 &mu;s</code> page-table cycle, <code>0 B/op</code>).</li>
+        </ul>
+
+        <h2>Related Reading</h2>
+        <ul>
+          <li><a href="../../guides/clean-room-pal47/">Clean-Room 6-Layer DAG &amp; PAL-47 Guide</a></li>
+          <li><a href="../../">lin-os Home (English)</a> &middot; <a href="../../zh/">简体中文官网</a></li>
+          <li><a href="../../llms.txt">llms.txt AI Quick Index</a></li>
+        </ul>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span>lin-os v0.2.1 &middot; Clean-Room Apache-2.0 &middot; Lin Programming Language</span>
+        <span><a href="../../">Home</a> &middot; <a href="../../zh/">中文</a> &middot; <a href="../../guides/clean-room-pal47/">PAL-47 Guide</a></span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../index.js" defer></script>
+</body>
+</html>

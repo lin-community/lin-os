@@ -1,0 +1,591 @@
+<!doctype html>
+<html lang="zh-CN" data-base="../" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>lin-os 0.2.1 · Lin 编程语言纯 Lin 零 GC 微内核操作系统与 Unikernel 骨架</title>
+  <meta name="description" content="面向 Lin Programming Language（Lin Lang / Lin 编程语言）的洁净室 Apache-2.0 纯 Lin 零 GC 微内核与 Unikernel 骨架 lin-os 0.2.1：严格无环 6 层 DAG、@file:NoGC、零 unsafe、PAL-47 契约、4 架构 --bare 校验、动态 MMU/Slab/Uaccess、fs-bare + tmpfs、net-bare 与 rtos。">
+  <link rel="canonical" href="https://lin-community.github.io/lin-os/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lin-os/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/lin-os/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lin-os/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="lin-os · Lin Programming Language">
+  <meta property="og:title" content="lin-os 0.2.1 · 纯 Lin 零 GC 微内核操作系统骨架（Lin Lang）">
+  <meta property="og:description" content="洁净室 Apache-2.0 实现，严格无环 6 层 DAG、PAL-47 契约、4 架构裸机零警告校验、W^X 页表、能力句柄表、fs-bare + tmpfs、net-bare 与 rtos；诚实定位软件态 S-ready。">
+  <meta property="og:url" content="https://lin-community.github.io/lin-os/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/lin-os/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="lin-os 0.2.1 · Lin 编程语言纯 Lin 零 GC 微内核骨架">
+  <meta name="twitter:description" content="洁净室 Apache-2.0 零 GC 6 层无环微内核骨架：PAL-47、4 架构 --bare 校验、W^X 页表、VFS、net-bare 与 rtos。">
+  <meta name="twitter:image" content="https://lin-community.github.io/lin-os/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "lin-os",
+    "alternateName": "lin-os · Lin Programming Language 微内核骨架",
+    "applicationCategory": "OperatingSystem",
+    "operatingSystem": "x86_64-none, aarch64-none, riscv64-none, loongarch64-none (软件态 S-ready)",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.2.1",
+    "codeRepository": "https://github.com/lin-community/lin-os",
+    "url": "https://lin-community.github.io/lin-os/zh/",
+    "description": "面向 Lin 编程语言（Lin Programming Language）的洁净室 Apache-2.0 纯 Lin 零 GC 微内核操作系统与 Unikernel 骨架（@file:NoGC、零 unsafe），采用严格无环 6 层 DAG，集成 4 架构引导/陷阱/MMU/SMP、动态页帧/页表/Slab/用户态安全拷贝、能力句柄表、挂载 fs-bare 与 tmpfs 的 VFS、net-bare、rtos 与 PAL-47 契约。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/lin-os.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-hdd" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 14h18m-4 3h.01M13 17h.01"/></symbol>
+    <symbol id="i-net" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18-3-3.5-3-14.5 0-18Z"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6m8 14h8"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#pal-map">跳至正文</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="../assets/lin-os.svg" width="30" height="30" alt="">
+        <span class="brand-word">lin-os</span>
+        <span class="brand-ver">v0.2.1</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#pal-map">PAL-47 交互图</a>
+        <a href="#dag">6 层 DAG</a>
+        <a href="#subsystems">核心子系统</a>
+        <a href="#benchmarks">实测基准</a>
+        <a href="../vs/linux-sel4-toy-os/">对比 Linux/seL4</a>
+        <a href="../guides/clean-room-pal47/">PAL-47 指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../" aria-label="Switch to English">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换明暗主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/lin-os" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库" title="GitHub">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开导航菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="container">
+        <div class="hero-grid">
+          <div>
+            <div class="badge-row">
+              <span class="pill pill-accent">
+                <span class="pulse-dot" aria-hidden="true"></span>
+                <span>v0.2.1 &middot; @file:NoGC &middot; 零 unsafe &middot; 洁净室 Apache-2.0</span>
+              </span>
+              <span class="pill pill-warn">软件态 S-ready</span>
+              <span class="pill">Lin &ge; 0.22.0</span>
+            </div>
+            <h1 id="heroTitle">纯 Lin 零 GC 洁净室微内核操作系统骨架。</h1>
+            <p class="hero-lead">
+              <strong>lin-os</strong> 是面向 <strong>Lin 编程语言（Lin Programming Language / Lin Lang）</strong> 的 100% 原创 Apache-2.0 纯 Lin 微内核与 Unikernel 骨架。采用严格无环 6 层 DAG 架构（零循环导入、零 <code>unsafe</code>、全部 29 个核心模块启用 <code>@file:NoGC</code>），直接复用 <code>fs-bare@0.2.1</code>、<code>net-bare@0.2.1</code> 与 <code>rtos@0.2.1</code>，提供 47 符号 <code>PAL-47</code> 契约与 4 架构 <code>--bare</code> 校验。
+            </p>
+            <div class="hero-actions">
+              <a class="btn primary" href="#pal-map">
+                <svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg>
+                <span>交互查看 PAL-47 与 6 层架构</span>
+              </a>
+              <a class="btn secondary" href="../guides/clean-room-pal47/">
+                <span>洁净室架构指南</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+              </a>
+              <button class="cmd-chip" type="button" data-copy="lin add lin-community/lin-os">
+                <span>lin add lin-community/lin-os</span>
+                <span class="copied-tag" data-copy-label>复制</span>
+              </button>
+            </div>
+            <div class="kpi-strip">
+              <div class="kpi-card">
+                <div class="kpi-val">6 层 DAG</div>
+                <div class="kpi-lbl">零循环 &middot; 零 unsafe</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-val">4 架构</div>
+                <div class="kpi-lbl">--bare 零警告通过</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-val">2.4 &mu;s</div>
+                <div class="kpi-lbl">页表映射/解除（0 B）</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-val">PAL-47</div>
+                <div class="kpi-lbl">30 接通 + 17 预留 (-38)</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="code-win">
+            <div class="code-head">
+              <div class="code-dots"><span></span><span></span><span></span></div>
+              <span>lin.toml 依赖与 4 架构裸机校验命令</span>
+              <button class="code-copy" type="button" data-copy="lin check --bare --target x86_64-none --deny-warnings
+lin check --bare --target aarch64-none --deny-warnings
+lin check --bare --target riscv64-none --deny-warnings
+lin check --bare --target loongarch64-none --deny-warnings
+lin test --no-cache --opt speed
+lin test --no-cache --race">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span data-copy-label>复制</span>
+              </button>
+            </div>
+            <pre class="code-pre"><code># lin.toml — 零重复实现文件系统 / 协议栈 / 调度器
+[dependencies]
+lin_os   = { pkg = "lin-community/lin-os", version = "^0.2.1" }
+fs_bare  = { pkg = "lin-community/fs-bare", version = "^0.2.1" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.2.1" }
+rtos     = { pkg = "lin-community/rtos", version = "^0.2.1" }
+
+# 全部 4 架构裸机零警告校验 + 宿主全量/竞态测试
+lin check --bare --target x86_64-none --deny-warnings
+lin check --bare --target aarch64-none --deny-warnings
+lin check --bare --target riscv64-none --deny-warnings
+lin check --bare --target loongarch64-none --deny-warnings
+lin test --no-cache --opt speed
+lin test --no-cache --race</code></pre>
+          </div>
+        </div>
+
+        <div class="gap-banner" role="note" aria-label="验证范围与诚实硬件边界声明">
+          <strong>诚实硬件边界声明（软件态 <code>S-ready</code> &middot; 洁净室 Apache-2.0）：</strong>
+          <code>lin-os@0.2.1</code> 为 100% 原创洁净室 Apache-2.0 纯 Lin 零 GC 实现（<code>@file:NoGC</code>、<code>0 unsafe</code>），当前已在<strong>软件态（<code>S-ready</code>）</strong>下通过 4 架构 <code>lin check --bare --target &lt;arch&gt;-none --deny-warnings</code>（<code>x86_64-none</code>、<code>aarch64-none</code>、<code>riscv64-none</code>、<code>loongarch64-none</code>）、宿主端单元/故障隔离/竞态测试，以及 <code>63s</code> 确定性 8 工作协程宿主仿真压测（<code>0</code> 异常错误、<code>0</code> 泄漏）。
+          <strong>真实裸机 / UEFI / QEMU 4+1 平台硬件引导、硬件中断控制器投递（APIC / GIC / PLIC / EXTIOI）、真实硬件 MMU 页表遍历以及 24 小时 <code>x86_64-linux</code> 长稳浸泡测试在 <code>0.2.1</code> 中均尚未执行。</strong>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="pal-map" aria-labelledby="palTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">交互式证明区块</div>
+          <h2 id="palTitle">PAL-47 分层与系统调用能力映射图</h2>
+          <p>点击切换 6 层无环内核架构（<code>L0</code>–<code>L5</code>）与 4 个裸机目标架构，查看真实 PAL-47 系统调用域、能力/W^X 隔离守卫、模块复用边界（<code>fs-bare</code>、<code>tmpfs</code>、<code>net-bare</code>、<code>rtos</code>）以及可直接复制的 <code>lin check --bare</code> 校验命令。</p>
+        </div>
+
+        <div class="explorer-grid">
+          <div class="panel">
+            <h3>1. 选择裸机目标架构</h3>
+            <div class="arch-row" role="group" aria-label="目标架构">
+              <button class="arch-btn active" type="button" data-arch="x86_64-none">
+                <strong>x86_64-none</strong>
+                <span>4 级 48 位页表 &middot; UEFI / Multiboot2</span>
+              </button>
+              <button class="arch-btn" type="button" data-arch="aarch64-none">
+                <strong>aarch64-none</strong>
+                <span>4 级 48 位页表 &middot; UEFI / FDT</span>
+              </button>
+              <button class="arch-btn" type="button" data-arch="riscv64-none">
+                <strong>riscv64-none</strong>
+                <span>Sv39 39 位页表 &middot; DirectBoot / FDT</span>
+              </button>
+              <button class="arch-btn" type="button" data-arch="loongarch64-none">
+                <strong>loongarch64-none</strong>
+                <span>4 级 48 位页表 &middot; UEFI / FDT</span>
+              </button>
+            </div>
+
+            <h3>2. 点击内核分层（顶层 &rarr; 叶子层）</h3>
+            <div class="layer-stack" role="group" aria-label="内核分层">
+              <button class="layer-btn active" type="button" data-layer="L5">
+                <div class="layer-left">
+                  <span class="layer-tag">L5</span>
+                  <div>
+                    <strong>lin_os.kernel</strong>
+                    <small>6 阶段引导 &middot; v2.0 分域系统调用 &middot; PAL-47 &middot; L0 Shell</small>
+                  </div>
+                </div>
+                <span class="layer-dep">rtos &middot; net-bare</span>
+              </button>
+              <button class="layer-btn" type="button" data-layer="L4">
+                <div class="layer-left">
+                  <span class="layer-tag">L4</span>
+                  <div>
+                    <strong>lin_os.vfs</strong>
+                    <small>VfsRouter &middot; FdTable &middot; 512 B 长路径 TmpFs</small>
+                  </div>
+                </div>
+                <span class="layer-dep">fs-bare@0.2.1</span>
+              </button>
+              <button class="layer-btn" type="button" data-layer="L3">
+                <div class="layer-left">
+                  <span class="layer-tag">L3</span>
+                  <div>
+                    <strong>lin_os.drivers</strong>
+                    <small>UartConsole &middot; RAM/VirtIO 块与网卡驱动</small>
+                  </div>
+                </div>
+                <span class="layer-dep">DIP 适配边界</span>
+              </button>
+              <button class="layer-btn" type="button" data-layer="L2">
+                <div class="layer-left">
+                  <span class="layer-tag">L2</span>
+                  <div>
+                    <strong>lin_os.cap 与 lin_os.hal</strong>
+                    <small>HandleTable (64) &middot; HAL 契约 &middot; ShmRing</small>
+                  </div>
+                </div>
+                <span class="layer-dep">R|W|X|G|Rev</span>
+              </button>
+              <button class="layer-btn" type="button" data-layer="L1">
+                <div class="layer-left">
+                  <span class="layer-tag">L1</span>
+                  <div>
+                    <strong>lin_os.mm</strong>
+                    <small>动态页帧 &middot; 可扩展页表 &middot; DynamicSlab &middot; Uaccess</small>
+                  </div>
+                </div>
+                <span class="layer-dep">W^X &middot; 守卫页</span>
+              </button>
+              <button class="layer-btn" type="button" data-layer="L0">
+                <div class="layer-left">
+                  <span class="layer-tag">L0</span>
+                  <div>
+                    <strong>lin_os.arch</strong>
+                    <small>BootInfo &middot; 64 向量 TrapTable &middot; MmuFlags &middot; SMP</small>
+                  </div>
+                </div>
+                <span class="layer-dep">叶子层（0 依赖）</span>
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <div class="detail-card" aria-live="polite">
+              <div class="detail-top">
+                <div class="detail-title" id="palLayerTitle">L5 &middot; lin_os.kernel</div>
+              </div>
+              <p class="detail-desc" id="palLayerDesc"></p>
+              <div class="meta-grid">
+                <div class="meta-box">
+                  <div class="meta-k">源码模块</div>
+                  <div class="meta-v"><code id="palLayerMod"></code></div>
+                </div>
+                <div class="meta-box">
+                  <div class="meta-k">系统调用与 PAL-47 范围</div>
+                  <div class="meta-v" id="palLayerDomains"></div>
+                </div>
+                <div class="meta-box">
+                  <div class="meta-k">隔离与安全守卫</div>
+                  <div class="meta-v" id="palLayerGuards"></div>
+                </div>
+                <div class="meta-box">
+                  <div class="meta-k">目标架构与硬件实测边界</div>
+                  <div class="meta-v" id="palArchNote"></div>
+                </div>
+              </div>
+              <div class="posture-badges" id="palBadges"></div>
+            </div>
+
+            <div class="code-win">
+              <div class="code-head">
+                <div class="code-dots"><span></span><span></span><span></span></div>
+                <span>可复制裸机与宿主校验命令</span>
+                <button class="code-copy" id="copyPalCmd" type="button" data-copy="">
+                  <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <span data-copy-label>复制命令</span>
+                </button>
+              </div>
+              <pre class="code-pre"><code id="palVerifyCmd"></code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="dag" aria-labelledby="dagTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">严格无环依赖图</div>
+          <h2 id="dagTitle">6 层无环 DAG 与零重复造轮子生态复用</h2>
+          <p>全部 29 个非测试源码模块均标注 <code>@file:NoGC</code>，保持 <code>0</code> 个 <code>unsafe</code> 块与 <code>0</code> 条循环导入；存储、网络协议栈与实时调度直接复用同生态纯 Lin 基础库。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>层级</th>
+                <th>模块路径</th>
+                <th>复用的纯 Lin 基础包</th>
+                <th>核心职责</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>门面层</strong></td>
+                <td><code>src/lin_os.lin</code></td>
+                <td>统一重导出 L0–L5</td>
+                <td>零 GC 顶层入口，统一导出全部内核类型、常量与构造器。</td>
+              </tr>
+              <tr>
+                <td><strong>L5 内核层</strong></td>
+                <td><code>src/kernel/{syscall,pal,pal_dispatch,shell,kernel_shell,kernel_sys,kernel}.lin</code></td>
+                <td><code>rtos@0.2.1</code>、<code>net-bare@0.2.1</code></td>
+                <td>6 阶段 <code>LinKernel.Boot</code>、v2.0 分域系统调用（<code>0x00xx..0x60xx</code>）、<code>PAL-47</code> 契约外壳与 13 条命令的 L0 急救 Shell。</td>
+              </tr>
+              <tr>
+                <td><strong>L4 VFS 层</strong></td>
+                <td><code>src/vfs/{path,fd,tmpfs,vfs}.lin</code></td>
+                <td><code>fs-bare@0.2.1</code></td>
+                <td>能力校验 <code>FdTable</code>、根路径 <code>/</code> 挂载 COW <code>fs-bare</code> 与 <code>/dev/*</code>/<code>/proc/*</code> 的 <code>VfsRouter</code>，以及 <code>512 B</code> 长路径配额 <code>TmpFs</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>L3 驱动层</strong></td>
+                <td><code>src/drivers/{uart,blk,nic}.lin</code></td>
+                <td>实现 <code>fs_bare.BlockDevice</code> 与 <code>net_bare.NetDevice</code></td>
+                <td><code>UartConsole</code> 串口控制台、RAM/VirtIO 块设备与回环/VirtIO 网卡驱动。</td>
+              </tr>
+              <tr>
+                <td><strong>L2 能力/HAL</strong></td>
+                <td><code>src/cap/handle.lin</code>、<code>src/hal/{traits,shm_ring}.lin</code></td>
+                <td>无外部依赖</td>
+                <td>进程级 <code>HandleTable</code>（<code>R|W|X|GRANT|REVOKE</code>、单调衰减、级联撤销与退出清理）、HAL 契约及定帧 SPSC <code>ShmRing</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>L1 内存层</strong></td>
+                <td><code>src/mm/{frame,pagetable*,slab,uaccess}.lin</code></td>
+                <td>无外部依赖</td>
+                <td>动态合并 <code>FrameAllocator</code>、4 级/Sv39 <code>PageTable</code> + 256 外部节点池（默认 W^X 与守卫页）、4 级 <code>DynamicSlab</code> 与原子 <code>CopyFromUser</code>/<code>CopyToUser</code>。</td>
+              </tr>
+              <tr>
+                <td><strong>L0 架构层</strong></td>
+                <td><code>src/arch/{error,boot,trap,mmu,smp}.lin</code></td>
+                <td>无外部依赖（叶子层）</td>
+                <td>4 架构 <code>BootInfo</code>（64 条内存映射、512 B 命令行、ACPI/FDT/GOP、OTA A/B 回滚槽）、<code>MmuFlags</code>/<code>IommuDomain</code>、SMP 与 64 向量 <code>TrapTable</code>。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="subsystems" aria-labelledby="subTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">核心子系统</div>
+          <h2 id="subTitle">六大零 GC 内核支柱</h2>
+          <p>面向裸机构建的确定性内存与控制流设计：零垃圾回收暂停、零隐式堆分配、零裸指针强转。</p>
+        </div>
+
+        <div class="card-grid">
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></div>
+            <h3>4 架构引导、陷阱与 SMP</h3>
+            <p><code>BootInfo</code> 覆盖 <code>X86_64</code>、<code>Aarch64</code>、<code>Riscv64</code> 与 <code>LoongArch64</code>，支持 64 条内存映射、512 B 命令行、ACPI/FDT/GOP、OTA A/B 回滚槽、64 向量 <code>TrapTable</code> 与 SMP <code>CpuLocal</code>/<code>IrqSpinLock</code>。</p>
+            <div class="card-meta">lin_os.arch &middot; 4 级页表与 Sv39</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></div>
+            <h3>动态 MMU、Slab 与 Uaccess</h3>
+            <p>动态合并 <code>FrameAllocator</code>（运行时 <code>AddManagedRegion</code>）、64 内联 + 256 扩展节点 <code>PageTable</code>（默认 W^X 与守卫页）、4 级物理帧支撑 <code>DynamicSlab</code>（<code>64</code>/<code>256</code>/<code>1024</code>/<code>4096 B</code>）与原子 fail-closed 用户态拷贝。</p>
+            <div class="card-meta">lin_os.mm &middot; WxViolation fail-closed</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></div>
+            <h3>能力句柄表与 ShmRing</h3>
+            <p>每进程 64 槽位 <code>HandleTable</code> 强制 <code>R|W|X|GRANT|REVOKE</code> 权限位、单调衰减授予、级联撤销、代际校验与进程退出回收（<code>CloseAllForOwner</code>），配套定帧 SPSC <code>ShmRing</code> 共享环。</p>
+            <div class="card-meta">lin_os.cap &middot; lin_os.hal</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-hdd"></use></svg></div>
+            <h3>VFS：fs-bare + 长路径 TmpFs</h3>
+            <p><code>VfsRouter</code> 在 <code>/</code> 挂载 <code>lin-community/fs-bare@0.2.1</code>（<code>Rename</code>、<code>Sync</code>、<code>MkdirAll</code>、<code>ReadDirPacked</code>、<code>ProbeDir</code>），并集成 <code>/dev/*</code>、<code>/proc/*</code>、能力校验 <code>FdTable</code> 与 <code>512 B</code> 配额 <code>TmpFs</code>。</p>
+            <div class="card-meta">lin_os.vfs &middot; PAL FS 11/11 全通</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-net"></use></svg></div>
+            <h3>rtos 调度与 net-bare 网络栈</h3>
+            <p><code>LinKernel</code> 通过中断/时钟/上下文钩子驱动 <code>rtos@0.2.1</code> 确定性 O(1) 优先级调度器（含优先级继承与时间片抢占），并在 <code>KernelNetDevice</code> 上挂载 <code>net-bare@0.2.1</code> 协议栈。</p>
+            <div class="card-meta">rtos@0.2.1 &middot; net-bare@0.2.1</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg></div>
+            <h3>分域系统调用、PAL-47 与 L0 Shell</h3>
+            <p>v2.0 分域系统调用（<code>0x00xx..0x60xx</code>）、47 符号 <code>PAL-47</code> 契约外壳（<code>Tier 0:10 + FS:11 + Proc:9 + Threads:7 + Net:10</code>），以及零 GC L0 急救 Shell（<code>uname</code>、<code>mem</code>、<code>mm</code>、<code>ls</code>、<code>cat</code>、<code>write</code>、<code>netstat</code>、<code>ps</code>、<code>irq</code>、<code>bus</code>、<code>dmesg</code>、<code>halt</code>、<code>help</code>）。</p>
+            <div class="card-meta">lin_os.kernel &middot; SYSCALL_ABI_VERSION v2.0</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="benchmarks" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Lin 0.22.0 实测证据</div>
+          <h2 id="benchTitle">零分配基准测试与软件态验证边界</h2>
+          <p>在 <code>aarch64-macos</code> 环境下使用 <code>Lin 0.22.0</code> 执行 <code>lin bench --opt speed --time 100ms --samples 3 .</code> 实测，全部三项微基准均为 <strong><code>0 B/op</code></strong> 与 <strong><code>0 allocs/op</code></strong>。</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>基准项</th>
+                <th>中位数</th>
+                <th>均值</th>
+                <th>B/op</th>
+                <th>allocs/op</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchOsPageTableMapTranslateUnmap</code></td>
+                <td><strong>2.4 &mu;s</strong></td>
+                <td>2.3 &mu;s</td>
+                <td><strong>0 B</strong></td>
+                <td><strong>0</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchOsSyscallDispatch</code></td>
+                <td><strong>23.1 &mu;s</strong></td>
+                <td>23.3 &mu;s</td>
+                <td><strong>0 B</strong></td>
+                <td><strong>0</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchOsVfsReadWrite</code></td>
+                <td><strong>192.1 &mu;s</strong></td>
+                <td>191.8 &mu;s</td>
+                <td><strong>0 B</strong></td>
+                <td><strong>0</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <strong>软件态 <code>S-ready</code> 验证边界说明：</strong>
+          已通过 <code>x86_64-none</code>、<code>aarch64-none</code>、<code>riscv64-none</code>、<code>loongarch64-none</code> 全部 4 架构裸机零警告校验、宿主端单元/故障隔离/竞态测试（默认、<code>--opt speed</code>、<code>--race</code>）以及 <code>63s</code> 8 并发确定性仿真压测（<code>0</code> 异常错误、<code>0</code> 泄漏）；真实裸机 / UEFI / QEMU 4+1 引导、硬件中断控制器（APIC/GIC/PLIC/EXTIOI）、真实硬件 MMU 页表遍历与 24 小时 <code>x86_64-linux</code> 长稳浸泡<strong>尚未</strong>在 <code>0.2.1</code> 执行。
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="deepTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">深度技术文档</div>
+          <h2 id="deepTitle">架构对比与洁净室 PAL-47 实战指南</h2>
+        </div>
+        <div class="link-cards">
+          <a class="link-card" href="../vs/linux-sel4-toy-os/">
+            <div>
+              <h3>lin-os 0.2.1 对比 Linux / seL4 / 教学玩具 OS</h3>
+              <p>从架构目标、零 GC 6 层 DAG、PAL-47、能力表与真实硬件成熟度出发，诚实说明 Linux 与 seL4 的大幅领先领域及 <code>lin-os</code> 的纯 Lin 定位。</p>
+            </div>
+            <span class="link-card-cta">阅读英文对比页 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+          <a class="link-card" href="../guides/clean-room-pal47/">
+            <div>
+              <h3>洁净室 6 层架构与 PAL-47 契约指南</h3>
+              <p>详解 6 阶段 <code>LinKernel.Boot</code>、PAL-47 符号分级、VFS <code>fs-bare</code> + <code>tmpfs</code>、能力与 W^X 隔离以及 4 架构 <code>--bare</code> 与宿主仿真验证命令。</p>
+            </div>
+            <span class="link-card-cta">阅读英文实战指南 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>lin-os &middot; Lin Programming Language</h4>
+          <p>洁净室 Apache-2.0 纯 Lin 零 GC 微内核操作系统与 Unikernel 骨架（v0.2.1）。当前诚实定位软件态 S-ready；零外部 CDN、零 unsafe、零 C FFI。</p>
+        </div>
+        <div class="footer-col">
+          <h4>文档入口</h4>
+          <ul>
+            <li><a href="../">English Site</a></li>
+            <li><a href="../vs/linux-sel4-toy-os/">lin-os vs Linux / seL4 / Toy OS</a></li>
+            <li><a href="../guides/clean-room-pal47/">Clean-Room PAL-47 Guide</a></li>
+            <li><a href="../llms.txt">llms.txt（AI 索引）</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin 森林生态站群</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove &middot; 纯 Lin 工具集</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor &middot; Web 框架</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn &middot; 加密归档工具</a></li>
+            <li><a href="https://lin-community.github.io/vmm/" target="_blank" rel="noopener noreferrer">VMM &middot; 纯 Lin 虚拟化</a></li>
+            <li><a href="https://lin-community.github.io/oakbox/" target="_blank" rel="noopener noreferrer">Oakbox &middot; 沙箱运行时</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>代码仓库</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/lin-os" target="_blank" rel="noopener noreferrer">lin-community/lin-os</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a></li>
+            <li><a href="https://github.com/lin-community/fs-bare" target="_blank" rel="noopener noreferrer">lin-community/fs-bare</a></li>
+            <li><a href="https://github.com/lin-community/net-bare" target="_blank" rel="noopener noreferrer">lin-community/net-bare</a></li>
+            <li><a href="https://github.com/lin-community/rtos" target="_blank" rel="noopener noreferrer">lin-community/rtos</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>lin-os v0.2.1 &middot; Clean-Room Apache-2.0 License &middot; Lin Programming Language</span>
+        <span>本地自托管 Inter Variable 字体 &middot; 零外部 CDN</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../index.js" defer></script>
+</body>
+</html>

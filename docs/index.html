@@ -1,0 +1,591 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>lin-os 0.2.1 · Pure-Lin Zero-GC Microkernel Skeleton for Lin Programming Language</title>
+  <meta name="description" content="lin-os 0.2.1 for the Lin Programming Language (Lin Lang): clean-room Apache-2.0 pure-Lin zero-GC (@file:NoGC, 0 unsafe) microkernel OS and unikernel skeleton with 6-layer acyclic DAG, PAL-47 contract, 4-arch --bare targets, dynamic MMU/slab/uaccess, VFS (fs-bare + tmpfs), net-bare, and rtos.">
+  <link rel="canonical" href="https://lin-community.github.io/lin-os/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lin-os/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/lin-os/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lin-os/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="lin-os · Lin Programming Language">
+  <meta property="og:title" content="lin-os 0.2.1 · Pure-Lin Zero-GC Microkernel Skeleton for Lin Lang">
+  <meta property="og:description" content="Clean-room Apache-2.0 pure-Lin zero-GC microkernel skeleton: 6-layer acyclic DAG, PAL-47 contract, 4-arch bare-metal checks, W^X page tables, capability handles, fs-bare + tmpfs, net-bare, and rtos. Verified to software-state S-ready.">
+  <meta property="og:url" content="https://lin-community.github.io/lin-os/">
+  <meta property="og:image" content="https://lin-community.github.io/lin-os/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="zh_CN">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="lin-os 0.2.1 · Pure-Lin Zero-GC Microkernel for Lin Programming Language">
+  <meta name="twitter:description" content="Clean-room Apache-2.0 zero-GC 6-layer acyclic microkernel skeleton with PAL-47, 4-arch --bare targets, W^X page tables, VFS, net-bare, and rtos.">
+  <meta name="twitter:image" content="https://lin-community.github.io/lin-os/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "lin-os",
+    "alternateName": "lin-os for Lin Programming Language",
+    "applicationCategory": "OperatingSystem",
+    "operatingSystem": "x86_64-none, aarch64-none, riscv64-none, loongarch64-none (software-state S-ready)",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.2.1",
+    "codeRepository": "https://github.com/lin-community/lin-os",
+    "url": "https://lin-community.github.io/lin-os/",
+    "description": "Clean-room Apache-2.0 pure-Lin zero-GC microkernel OS and unikernel skeleton (@file:NoGC, 0 unsafe) with strictly acyclic 6-layer DAG, 4-arch boot/trap/MMU/SMP descriptors, dynamic frame/page-table/slab/uaccess, capability handles, VFS mounting fs-bare + tmpfs, net-bare networking, rtos scheduling, domain syscalls, and PAL-47 contract."
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="assets/lin-os.svg">
+  <link rel="preload" href="assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-hdd" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 14h18m-4 3h.01M13 17h.01"/></symbol>
+    <symbol id="i-net" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18-3-3.5-3-14.5 0-18Z"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6m8 14h8"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#pal-map">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="assets/lin-os.svg" width="30" height="30" alt="">
+        <span class="brand-word">lin-os</span>
+        <span class="brand-ver">v0.2.1</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="#pal-map">PAL-47 Map</a>
+        <a href="#dag">6-Layer DAG</a>
+        <a href="#subsystems">Subsystems</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="vs/linux-sel4-toy-os/">vs Linux / seL4</a>
+        <a href="guides/clean-room-pal47/">PAL-47 Guide</a>
+        <a href="llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="zh/" aria-label="Switch to Chinese">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle color theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/lin-os" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository" title="GitHub">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="container">
+        <div class="hero-grid">
+          <div>
+            <div class="badge-row">
+              <span class="pill pill-accent">
+                <span class="pulse-dot" aria-hidden="true"></span>
+                <span>v0.2.1 &middot; @file:NoGC &middot; 0 unsafe &middot; Clean-Room Apache-2.0</span>
+              </span>
+              <span class="pill pill-warn">Software-State S-ready</span>
+              <span class="pill">Lin &ge; 0.22.0</span>
+            </div>
+            <h1 id="heroTitle">Clean-room, zero-GC microkernel skeleton in pure Lin.</h1>
+            <p class="hero-lead">
+              <strong>lin-os</strong> is a 100% original Apache-2.0 pure-Lin microkernel OS &amp; unikernel skeleton for the <strong>Lin Programming Language</strong> (Lin Lang). Built as a strictly acyclic 6-layer DAG (<code>0</code> import cycles, <code>0</code> <code>unsafe</code>, <code>@file:NoGC</code> across all 29 kernel modules), it composes <code>fs-bare@0.2.1</code>, <code>net-bare@0.2.1</code>, and <code>rtos@0.2.1</code> with a 47-symbol <code>PAL-47</code> contract and 4-architecture <code>--bare</code> target verification.
+            </p>
+            <div class="hero-actions">
+              <a class="btn primary" href="#pal-map">
+                <svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg>
+                <span>Explore PAL-47 &amp; Layers</span>
+              </a>
+              <a class="btn secondary" href="guides/clean-room-pal47/">
+                <span>Architecture Guide</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+              </a>
+              <button class="cmd-chip" type="button" data-copy="lin add lin-community/lin-os">
+                <span>lin add lin-community/lin-os</span>
+                <span class="copied-tag" data-copy-label>Copy</span>
+              </button>
+            </div>
+            <div class="kpi-strip">
+              <div class="kpi-card">
+                <div class="kpi-val">6 Layers</div>
+                <div class="kpi-lbl">0 cycles &middot; 0 unsafe</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-val">4 Archs</div>
+                <div class="kpi-lbl">--bare 0w static checks</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-val">2.4 &mu;s</div>
+                <div class="kpi-lbl">PageTable map/unmap (0 B)</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-val">PAL-47</div>
+                <div class="kpi-lbl">30 live + 17 reserved (-38)</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="code-win">
+            <div class="code-head">
+              <div class="code-dots"><span></span><span></span><span></span></div>
+              <span>lin.toml &amp; 4-Arch Bare-Metal Verification</span>
+              <button class="code-copy" type="button" data-copy="lin check --bare --target x86_64-none --deny-warnings
+lin check --bare --target aarch64-none --deny-warnings
+lin check --bare --target riscv64-none --deny-warnings
+lin check --bare --target loongarch64-none --deny-warnings
+lin test --no-cache --opt speed
+lin test --no-cache --race">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span data-copy-label>Copy</span>
+              </button>
+            </div>
+            <pre class="code-pre"><code># lin.toml — zero duplicated FS / TCP-IP / scheduler logic
+[dependencies]
+lin_os   = { pkg = "lin-community/lin-os", version = "^0.2.1" }
+fs_bare  = { pkg = "lin-community/fs-bare", version = "^0.2.1" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.2.1" }
+rtos     = { pkg = "lin-community/rtos", version = "^0.2.1" }
+
+# 4-arch bare-metal checks (0 warnings) + host verification
+lin check --bare --target x86_64-none --deny-warnings
+lin check --bare --target aarch64-none --deny-warnings
+lin check --bare --target riscv64-none --deny-warnings
+lin check --bare --target loongarch64-none --deny-warnings
+lin test --no-cache --opt speed
+lin test --no-cache --race</code></pre>
+          </div>
+        </div>
+
+        <div class="gap-banner" role="note" aria-label="Verification scope and honest hardware gap disclosure">
+          <strong>Honest Hardware-Gap Disclosure (Software-State <code>S-ready</code> &middot; Clean-Room Apache-2.0):</strong>
+          <code>lin-os@0.2.1</code> is a 100% clean-room Apache-2.0 pure-Lin zero-GC codebase (<code>@file:NoGC</code>, <code>0 unsafe</code>) verified in <strong>software-state (<code>S-ready</code>)</strong> via 4-architecture <code>lin check --bare --target &lt;arch&gt;-none --deny-warnings</code> (<code>x86_64-none</code>, <code>aarch64-none</code>, <code>riscv64-none</code>, <code>loongarch64-none</code>), host-mode unit/fault/race suites, and a <code>63s</code> deterministic multi-worker host simulation (<code>0</code> unexpected errors, <code>0</code> leaks).
+          <strong>Real bare-metal / UEFI / QEMU 4+1 hardware boot, hardware interrupt controller delivery (APIC / GIC / PLIC / EXTIOI), real hardware MMU page-table walks, and a 24-hour <code>x86_64-linux</code> soak have NOT yet been executed.</strong>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="pal-map" aria-labelledby="palTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Interactive Proof Block</div>
+          <h2 id="palTitle">PAL-47 Layer &amp; Syscall Capability Map</h2>
+          <p>Click across the 6 acyclic kernel layers (<code>L0</code>–<code>L5</code>) and 4 freestanding bare-metal targets to inspect real PAL-47 syscall domains, capability/W^X guards, module reuse boundaries (<code>fs-bare</code>, <code>tmpfs</code>, <code>net-bare</code>, <code>rtos</code>), and copyable <code>lin check --bare</code> commands.</p>
+        </div>
+
+        <div class="explorer-grid">
+          <div class="panel">
+            <h3>1. Select Bare-Metal Target Architecture</h3>
+            <div class="arch-row" role="group" aria-label="Target architecture">
+              <button class="arch-btn active" type="button" data-arch="x86_64-none">
+                <strong>x86_64-none</strong>
+                <span>4-level 48-bit &middot; UEFI / Multiboot2</span>
+              </button>
+              <button class="arch-btn" type="button" data-arch="aarch64-none">
+                <strong>aarch64-none</strong>
+                <span>4-level 48-bit &middot; UEFI / FDT</span>
+              </button>
+              <button class="arch-btn" type="button" data-arch="riscv64-none">
+                <strong>riscv64-none</strong>
+                <span>Sv39 39-bit &middot; DirectBoot / FDT</span>
+              </button>
+              <button class="arch-btn" type="button" data-arch="loongarch64-none">
+                <strong>loongarch64-none</strong>
+                <span>4-level 48-bit &middot; UEFI / FDT</span>
+              </button>
+            </div>
+
+            <h3>2. Inspect Acyclic Kernel Layer (Top &rarr; Leaf)</h3>
+            <div class="layer-stack" role="group" aria-label="Kernel layers">
+              <button class="layer-btn active" type="button" data-layer="L5">
+                <div class="layer-left">
+                  <span class="layer-tag">L5</span>
+                  <div>
+                    <strong>lin_os.kernel</strong>
+                    <small>6-stage Boot &middot; Syscalls v2.0 &middot; PAL-47 &middot; L0 Shell</small>
+                  </div>
+                </div>
+                <span class="layer-dep">rtos &middot; net-bare</span>
+              </button>
+              <button class="layer-btn" type="button" data-layer="L4">
+                <div class="layer-left">
+                  <span class="layer-tag">L4</span>
+                  <div>
+                    <strong>lin_os.vfs</strong>
+                    <small>VfsRouter &middot; FdTable &middot; 512 B TmpFs</small>
+                  </div>
+                </div>
+                <span class="layer-dep">fs-bare@0.2.1</span>
+              </button>
+              <button class="layer-btn" type="button" data-layer="L3">
+                <div class="layer-left">
+                  <span class="layer-tag">L3</span>
+                  <div>
+                    <strong>lin_os.drivers</strong>
+                    <small>UartConsole &middot; RAM/VirtIO Blk &amp; NIC</small>
+                  </div>
+                </div>
+                <span class="layer-dep">DIP Adapters</span>
+              </button>
+              <button class="layer-btn" type="button" data-layer="L2">
+                <div class="layer-left">
+                  <span class="layer-tag">L2</span>
+                  <div>
+                    <strong>lin_os.cap &amp; lin_os.hal</strong>
+                    <small>HandleTable (64) &middot; HAL Traits &middot; ShmRing</small>
+                  </div>
+                </div>
+                <span class="layer-dep">R|W|X|G|Rev</span>
+              </button>
+              <button class="layer-btn" type="button" data-layer="L1">
+                <div class="layer-left">
+                  <span class="layer-tag">L1</span>
+                  <div>
+                    <strong>lin_os.mm</strong>
+                    <small>FrameAllocator &middot; PageTable &middot; DynamicSlab &middot; Uaccess</small>
+                  </div>
+                </div>
+                <span class="layer-dep">W^X &middot; Guard</span>
+              </button>
+              <button class="layer-btn" type="button" data-layer="L0">
+                <div class="layer-left">
+                  <span class="layer-tag">L0</span>
+                  <div>
+                    <strong>lin_os.arch</strong>
+                    <small>BootInfo &middot; 64-vec TrapTable &middot; MmuFlags &middot; SMP</small>
+                  </div>
+                </div>
+                <span class="layer-dep">Leaf (0 deps)</span>
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <div class="detail-card" aria-live="polite">
+              <div class="detail-top">
+                <div class="detail-title" id="palLayerTitle">L5 &middot; lin_os.kernel</div>
+              </div>
+              <p class="detail-desc" id="palLayerDesc"></p>
+              <div class="meta-grid">
+                <div class="meta-box">
+                  <div class="meta-k">Source Modules</div>
+                  <div class="meta-v"><code id="palLayerMod"></code></div>
+                </div>
+                <div class="meta-box">
+                  <div class="meta-k">Syscall / PAL-47 Scope</div>
+                  <div class="meta-v" id="palLayerDomains"></div>
+                </div>
+                <div class="meta-box">
+                  <div class="meta-k">Isolation &amp; Guards</div>
+                  <div class="meta-v" id="palLayerGuards"></div>
+                </div>
+                <div class="meta-box">
+                  <div class="meta-k">Target Arch &amp; Hardware Gap</div>
+                  <div class="meta-v" id="palArchNote"></div>
+                </div>
+              </div>
+              <div class="posture-badges" id="palBadges"></div>
+            </div>
+
+            <div class="code-win">
+              <div class="code-head">
+                <div class="code-dots"><span></span><span></span><span></span></div>
+                <span>Copyable Bare-Metal &amp; Host Verification Commands</span>
+                <button class="code-copy" id="copyPalCmd" type="button" data-copy="">
+                  <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <span data-copy-label>Copy Commands</span>
+                </button>
+              </div>
+              <pre class="code-pre"><code id="palVerifyCmd"></code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="dag" aria-labelledby="dagTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Strict Acyclic Dependency Graph</div>
+          <h2 id="dagTitle">6-Layer DAG &amp; Zero-Duplication Ecosystem Reuse</h2>
+          <p>Every non-test module across all 29 kernel files declares <code>@file:NoGC</code> with <code>0</code> <code>unsafe</code> blocks and <code>0</code> import cycles. Storage, networking, and scheduling are composed directly from sibling pure-Lin packages rather than re-implemented.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Layer</th>
+                <th>Module Path</th>
+                <th>Reused Pure-Lin Packages</th>
+                <th>Core Responsibilities</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Facade</strong></td>
+                <td><code>src/lin_os.lin</code></td>
+                <td>Re-exports L0–L5</td>
+                <td>Single zero-GC public facade exporting all kernel types, constants, and constructors.</td>
+              </tr>
+              <tr>
+                <td><strong>L5 (Kernel)</strong></td>
+                <td><code>src/kernel/{syscall,pal,pal_dispatch,shell,kernel_shell,kernel_sys,kernel}.lin</code></td>
+                <td><code>rtos@0.2.1</code>, <code>net-bare@0.2.1</code></td>
+                <td>6-stage <code>LinKernel.Boot</code>, v2.0 domain syscalls (<code>0x00xx..0x60xx</code>), <code>PAL-47</code> contract shell, L0 rescue shell (13 commands).</td>
+              </tr>
+              <tr>
+                <td><strong>L4 (VFS)</strong></td>
+                <td><code>src/vfs/{path,fd,tmpfs,vfs}.lin</code></td>
+                <td><code>fs-bare@0.2.1</code></td>
+                <td>Capability-checked <code>FdTable</code>, <code>VfsRouter</code> mounting COW <code>fs-bare</code> at <code>/</code> + <code>/dev/*</code> + <code>/proc/*</code>, and <code>512 B</code> long-path quota-enforced <code>TmpFs</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>L3 (Drivers)</strong></td>
+                <td><code>src/drivers/{uart,blk,nic}.lin</code></td>
+                <td>Implements <code>fs_bare.BlockDevice</code> &amp; <code>net_bare.NetDevice</code></td>
+                <td><code>UartConsole</code>, RAM/VirtIO block devices, and loopback/VirtIO NIC drivers.</td>
+              </tr>
+              <tr>
+                <td><strong>L2 (Cap/HAL)</strong></td>
+                <td><code>src/cap/handle.lin</code>, <code>src/hal/{traits,shm_ring}.lin</code></td>
+                <td>None (pure L0–L1)</td>
+                <td>Per-process <code>HandleTable</code> (<code>R|W|X|GRANT|REVOKE</code>, attenuation, cascading revoke, <code>CloseAllForOwner</code>), HAL traits, framed SPSC <code>ShmRing</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>L1 (MM)</strong></td>
+                <td><code>src/mm/{frame,pagetable*,slab,uaccess}.lin</code></td>
+                <td>None (pure L0)</td>
+                <td>Dynamic coalescing <code>FrameAllocator</code>, 4-level/Sv39 <code>PageTable</code> + 256-node <code>PtNodePool</code> (W^X, guard pages), 4-class <code>DynamicSlab</code>, atomic <code>CopyFromUser</code>/<code>CopyToUser</code>.</td>
+              </tr>
+              <tr>
+                <td><strong>L0 (Arch)</strong></td>
+                <td><code>src/arch/{error,boot,trap,mmu,smp}.lin</code></td>
+                <td>None (leaf)</td>
+                <td>4-arch <code>BootInfo</code> (64 mmap regions, 512 B cmdline, ACPI/FDT/GOP, OTA A/B slots), <code>MmuFlags</code> + <code>IommuDomain</code>, SMP <code>CpuLocal</code>/<code>IrqSpinLock</code>, 64-vector <code>TrapTable</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="subsystems" aria-labelledby="subTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Core Subsystems</div>
+          <h2 id="subTitle">Six Zero-GC Kernel Pillars</h2>
+          <p>Designed for predictable deterministic execution in freestanding Lin builds without heap allocation or unsafe pointer casts.</p>
+        </div>
+
+        <div class="card-grid">
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg></div>
+            <h3>4-Arch Boot, Trap &amp; SMP</h3>
+            <p><code>BootInfo</code> models <code>X86_64</code>, <code>Aarch64</code>, <code>Riscv64</code>, and <code>LoongArch64</code> with up to 64 memory regions, 512 B cmdline, ACPI/FDT/GOP descriptors, OTA A/B rollback slots, 64-vector <code>TrapTable</code>, and SMP <code>CpuLocal</code>/<code>IrqSpinLock</code>.</p>
+            <div class="card-meta">lin_os.arch &middot; 4-level &amp; Sv39 paging</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></div>
+            <h3>Dynamic MMU, Slab &amp; Uaccess</h3>
+            <p>Coalescing <code>FrameAllocator</code> (runtime <code>AddManagedRegion</code>), 64 inline + 256 external pool <code>PageTable</code> nodes with default W^X and guard pages, 4-class frame-backed <code>DynamicSlab</code> (<code>64</code>/<code>256</code>/<code>1024</code>/<code>4096 B</code>), and atomic fail-closed <code>CopyFromUser</code>/<code>CopyToUser</code>.</p>
+            <div class="card-meta">lin_os.mm &middot; WxViolation fail-closed</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></div>
+            <h3>Capability Handles &amp; ShmRing</h3>
+            <p>Per-process 64-slot <code>HandleTable</code> enforcing <code>R|W|X|GRANT|REVOKE</code>, monotonic grant attenuation, cascading revocation, generation checks, and owner exit cleanup (<code>CloseAllForOwner</code>), paired with framed SPSC <code>ShmRing</code> IPC.</p>
+            <div class="card-meta">lin_os.cap &middot; lin_os.hal</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-hdd"></use></svg></div>
+            <h3>VFS: fs-bare + Long-Path TmpFs</h3>
+            <p><code>VfsRouter</code> mounts <code>lin-community/fs-bare@0.2.1</code> (<code>Rename</code>, <code>Sync</code>, <code>MkdirAll</code>, <code>ReadDirPacked</code>, <code>ProbeDir</code>) at <code>/</code> alongside <code>/dev/*</code>, <code>/proc/*</code>, capability-checked <code>FdTable</code>, and <code>512 B</code> quota-enforced <code>TmpFs</code>.</p>
+            <div class="card-meta">lin_os.vfs &middot; 11/11 PAL FS symbols</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-net"></use></svg></div>
+            <h3>rtos Scheduling &amp; net-bare TCP/IP</h3>
+            <p><code>LinKernel</code> drives <code>rtos@0.2.1</code> deterministic O(1) priority scheduling (priority inheritance &amp; time-slice preemption) via IRQ/clock/context hooks and attaches <code>net-bare@0.2.1</code> (<code>NetStack</code>) over <code>KernelNetDevice</code>.</p>
+            <div class="card-meta">rtos@0.2.1 &middot; net-bare@0.2.1</div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon"><svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg></div>
+            <h3>Domain Syscalls, PAL-47 &amp; L0 Shell</h3>
+            <p>v2.0 domain-grouped syscalls (<code>0x00xx..0x60xx</code>), 47-symbol <code>PAL-47</code> contract shell (<code>Tier 0:10 + FS:11 + Proc:9 + Threads:7 + Net:10</code>), and zero-GC L0 rescue shell (<code>uname</code>, <code>mem</code>, <code>mm</code>, <code>ls</code>, <code>cat</code>, <code>write</code>, <code>netstat</code>, <code>ps</code>, <code>irq</code>, <code>bus</code>, <code>dmesg</code>, <code>halt</code>, <code>help</code>).</p>
+            <div class="card-meta">lin_os.kernel &middot; SYSCALL_ABI_VERSION v2.0</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="benchmarks" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Verified Lin 0.22.0 Evidence</div>
+          <h2 id="benchTitle">Zero-Allocation Benchmarks &amp; Software-State Verification</h2>
+          <p>Measured directly on <code>aarch64-macos</code> using <code>Lin 0.22.0</code> with <code>lin bench --opt speed --time 100ms --samples 3 .</code>. All three microbenchmarks execute with <strong><code>0 B/op</code></strong> and <strong><code>0 allocs/op</code></strong>.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Benchmark</th>
+                <th>Median</th>
+                <th>Mean</th>
+                <th>B/op</th>
+                <th>allocs/op</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchOsPageTableMapTranslateUnmap</code></td>
+                <td><strong>2.4 &mu;s</strong></td>
+                <td>2.3 &mu;s</td>
+                <td><strong>0 B</strong></td>
+                <td><strong>0</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchOsSyscallDispatch</code></td>
+                <td><strong>23.1 &mu;s</strong></td>
+                <td>23.3 &mu;s</td>
+                <td><strong>0 B</strong></td>
+                <td><strong>0</strong></td>
+              </tr>
+              <tr>
+                <td><code>BenchOsVfsReadWrite</code></td>
+                <td><strong>192.1 &mu;s</strong></td>
+                <td>191.8 &mu;s</td>
+                <td><strong>0 B</strong></td>
+                <td><strong>0</strong></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <strong>Software-State <code>S-ready</code> Boundary Summary:</strong>
+          Passed <code>lin check --bare --target &lt;arch&gt;-none --deny-warnings</code> (<code>0</code> warnings) on <code>x86_64-none</code>, <code>aarch64-none</code>, <code>riscv64-none</code>, and <code>loongarch64-none</code>, native host unit/fault/race suites (<code>default</code>, <code>--opt speed</code>, <code>--race</code>), and a <code>63s</code> 8-worker deterministic host simulation stress harness (<code>0</code> unexpected errors, <code>0</code> leaks). Real bare-metal / UEFI / QEMU 4+1 boot, hardware interrupt controllers (APIC/GIC/PLIC/EXTIOI), real hardware MMU page walks, and 24-hour <code>x86_64-linux</code> soak have <strong>not</strong> yet been executed in <code>0.2.1</code>.
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="deepTitle">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Technical Deep Dives</div>
+          <h2 id="deepTitle">Honest Comparisons &amp; Clean-Room PAL-47 Guide</h2>
+        </div>
+        <div class="link-cards">
+          <a class="link-card" href="vs/linux-sel4-toy-os/">
+            <div>
+              <h3>lin-os 0.2.1 vs Linux vs seL4 vs Toy OSes</h3>
+              <p>Candid comparison of clean-room Apache-2.0 <code>lin-os</code> against Linux, formally verified seL4, and educational toy kernels — highlighting where Linux and seL4 are years ahead (formal proof, hardware drivers, real boot) alongside <code>lin-os</code>'s zero-GC pure-Lin DAG niche.</p>
+            </div>
+            <span class="link-card-cta">Read Comparison <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+          <a class="link-card" href="guides/clean-room-pal47/">
+            <div>
+              <h3>Clean-Room 6-Layer DAG &amp; PAL-47 Guide</h3>
+              <p>Hands-on walkthrough of the 6-stage <code>LinKernel.Boot</code> sequence, PAL-47 tier map (30 live + 17 reserved), capability/W^X isolation, VFS <code>fs-bare</code> + <code>tmpfs</code> integration, and running the 4-arch <code>--bare</code> + host simulation suite.</p>
+            </div>
+            <span class="link-card-cta">Read Guide <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>lin-os &middot; Lin Programming Language</h4>
+          <p>Clean-room Apache-2.0 pure-Lin zero-GC microkernel OS &amp; unikernel skeleton (v0.2.1). Verified to software-state S-ready; zero external CDNs, zero unsafe, zero C FFI.</p>
+        </div>
+        <div class="footer-col">
+          <h4>Documentation</h4>
+          <ul>
+            <li><a href="zh/">简体中文官网</a></li>
+            <li><a href="vs/linux-sel4-toy-os/">lin-os vs Linux / seL4 / Toy OS</a></li>
+            <li><a href="guides/clean-room-pal47/">Clean-Room PAL-47 Guide</a></li>
+            <li><a href="llms.txt">llms.txt (AI Index)</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin Forest Ecosystem</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove &middot; Pure-Lin Kit</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor &middot; Web Framework</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn &middot; Encrypted Archiver</a></li>
+            <li><a href="https://lin-community.github.io/vmm/" target="_blank" rel="noopener noreferrer">VMM &middot; Pure-Lin Hypervisor</a></li>
+            <li><a href="https://lin-community.github.io/oakbox/" target="_blank" rel="noopener noreferrer">Oakbox &middot; Sandbox Runtime</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Repositories</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/lin-os" target="_blank" rel="noopener noreferrer">lin-community/lin-os</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a></li>
+            <li><a href="https://github.com/lin-community/fs-bare" target="_blank" rel="noopener noreferrer">lin-community/fs-bare</a></li>
+            <li><a href="https://github.com/lin-community/net-bare" target="_blank" rel="noopener noreferrer">lin-community/net-bare</a></li>
+            <li><a href="https://github.com/lin-community/rtos" target="_blank" rel="noopener noreferrer">lin-community/rtos</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>lin-os v0.2.1 &middot; Clean-Room Apache-2.0 License &middot; Lin Programming Language</span>
+        <span>Self-hosted Inter Variable font &middot; Zero external CDN</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="index.js" defer></script>
+</body>
+</html>

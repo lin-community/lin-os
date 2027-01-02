@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Clean-Room 6-Layer DAG &amp; PAL-47 Guide · lin-os 0.2.1 for Lin Programming Language</title>
+  <meta name="description" content="Hands-on guide to lin-os 0.2.1 for the Lin Programming Language: clean-room Apache-2.0 6-layer acyclic DAG, PAL-47 syscall contract, VFS fs-bare + tmpfs, capability and W^X isolation, and running 4-arch lin check --bare plus host simulation.">
+  <link rel="canonical" href="https://lin-community.github.io/lin-os/guides/clean-room-pal47/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lin-os/guides/clean-room-pal47/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lin-os/guides/clean-room-pal47/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="lin-os · Lin Programming Language">
+  <meta property="og:title" content="Clean-Room 6-Layer DAG &amp; PAL-47 Contract Guide — lin-os 0.2.1">
+  <meta property="og:description" content="Walk through lin-os 0.2.1's zero-GC 6-layer acyclic architecture, PAL-47 symbol contract, fs-bare + tmpfs VFS, capability/W^X isolation, and 4-arch bare-metal checks.">
+  <meta property="og:url" content="https://lin-community.github.io/lin-os/guides/clean-room-pal47/">
+  <meta property="og:image" content="https://lin-community.github.io/lin-os/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Clean-Room 6-Layer DAG &amp; PAL-47 Guide · lin-os 0.2.1">
+  <meta name="twitter:description" content="Technical guide to lin-os 0.2.1 for the Lin Programming Language: 6-layer DAG, PAL-47, capability/W^X isolation, and 4-arch --bare verification.">
+  <meta name="twitter:image" content="https://lin-community.github.io/lin-os/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Clean-Room 6-Layer DAG & PAL-47 Contract Guide — lin-os 0.2.1",
+    "description": "Hands-on technical guide to lin-os 0.2.1 for the Lin Programming Language covering 6-layer acyclic architecture, PAL-47 syscalls, VFS fs-bare + tmpfs, capability/W^X isolation, and 4-arch bare-metal verification.",
+    "url": "https://lin-community.github.io/lin-os/guides/clean-room-pal47/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "lin-os",
+      "softwareVersion": "0.2.1",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/lin-os",
+      "url": "https://lin-community.github.io/lin-os/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/lin-os.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/lin-os.svg" width="30" height="30" alt="">
+        <span class="brand-word">lin-os</span>
+        <span class="brand-ver">v0.2.1</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/linux-sel4-toy-os/">vs Linux / seL4</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></svg>
+          <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">lin-os</a>
+          <span>/</span>
+          <span>Guides</span>
+        </div>
+
+        <h1>Clean-Room 6-Layer DAG &amp; PAL-47 Verification Guide</h1>
+        <p class="subpage-lead">
+          A practical engineering guide to <strong>lin-os 0.2.1</strong> for the <strong>Lin Programming Language</strong> (Lin &ge; 0.22.0): how the clean-room Apache-2.0 zero-GC microkernel wires its 6 acyclic layers, enforces W^X and capability isolation, serves the 47-symbol <code>PAL-47</code> contract, and verifies all 4 freestanding <code>--bare</code> targets.
+        </p>
+
+        <div class="gap-banner" role="note">
+          <strong>Software-State <code>S-ready</code> Scope Reminder:</strong>
+          <code>lin-os@0.2.1</code> is a 100% original clean-room Apache-2.0 pure-Lin codebase (<code>@file:NoGC</code>, <code>0 unsafe</code>) verified via 4-arch <code>lin check --bare --target &lt;arch&gt;-none --deny-warnings</code>, native host unit/fault/race suites, and a <code>63s</code> deterministic multi-worker host simulation. <strong>Real bare-metal / UEFI / QEMU 4+1 hardware boot, hardware interrupt controller delivery (APIC/GIC/PLIC/EXTIOI), real hardware MMU page-table walks, and 24-hour <code>x86_64-linux</code> soak have NOT yet been executed.</strong>
+        </div>
+
+        <h2>1. Enforce the Strictly Acyclic 6-Layer DAG</h2>
+        <p>Every non-test module under <code>src/</code> declares <code>@file:NoGC</code> and may only import strictly lower layers. Circular imports and <code>unsafe</code> blocks are forbidden across the entire kernel core:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <span>Acyclic Layer Dependency Order (0 Cycles)</span>
+          </div>
+          <pre class="code-pre"><code>Facade:    lin_os         (src/lin_os.lin)
+Layer 5:   lin_os.kernel  (6-stage LinKernel.Boot, v2.0 syscalls, PAL-47, L0 shell, rtos + net_bare)
+Layer 4:   lin_os.vfs     (FdTable, VfsRouter mounting fs_bare@0.2.1 at /, 512 B TmpFs)
+Layer 3:   lin_os.drivers (UartConsole, KernelBlockDevice -> fs_bare, KernelNetDevice -> net_bare)
+Layer 2:   lin_os.cap     (HandleTable) &amp; lin_os.hal (HAL traits, SPSC ShmRing)
+Layer 1:   lin_os.mm      (FrameAllocator, PageTable + PtNodePool, DynamicSlab, Uaccess)
+Layer 0:   lin_os.arch    (4-arch BootInfo, 64-vec TrapTable, MmuFlags, IommuDomain, SMP)</code></pre>
+        </div>
+
+        <h2>2. Booting <code>LinKernel</code> Across the 6 Deterministic Stages</h2>
+        <p><code>LinKernel.Boot(config, blkDev, netDev)</code> brings up all subsystems in strict bottom-up order with fail-closed error propagation (<code>! arch.OsError</code>):</p>
+        <ol>
+          <li><strong>Arch &amp; Traps (<code>L0</code>)</strong>: validates <code>BootInfo</code> (magic <code>BOOT_INFO_MAGIC</code>, memory map, target architecture) and initializes the 64-vector <code>TrapTable</code>.</li>
+          <li><strong>Memory Management (<code>L1</code>)</strong>: initializes coalescing <code>FrameAllocator.FromBootInfo</code>, architecture-matched <code>PageTable.ForArch</code> (4-level 48-bit for x86_64/AArch64/LoongArch64, Sv39 39-bit for RISC-V), maps kernel <code>RX</code> text, <code>RW</code> data, an explicit <strong>guard page</strong>, and <code>RW</code> stack, plus <code>BumpAllocator</code>, <code>KernelSlab</code>, and 4-class <code>DynamicSlab</code>.</li>
+          <li><strong>Serial Console &amp; Cap/HAL (<code>L2</code>–<code>L3</code>)</strong>: initializes <code>HandleTable</code>, <code>CpuLocal</code>, <code>ShmRing</code>, <code>MemoryDisplaySurface</code>, and <code>UartConsole</code>.</li>
+          <li><strong>Deterministic Scheduler (<code>L5</code> + <code>rtos@0.2.1</code>)</strong>: boots <code>rtos.Kernel</code> with <code>KernelIrqController</code>, <code>KernelSystemClock</code>, and <code>KernelContextHook</code>, bringing up <code>init</code> and <code>idle</code> tasks.</li>
+          <li><strong>VFS &amp; Storage (<code>L4</code> + <code>fs-bare@0.2.1</code>)</strong>: mounts COW <code>fs-bare</code> at <code>/</code> over <code>KernelBlockDevice</code> alongside <code>/dev/*</code>, <code>/proc/*</code>, and <code>512 B</code> long-path <code>TmpFs</code>.</li>
+          <li><strong>Networking (<code>L5</code> + <code>net-bare@0.2.1</code>)</strong>: brings up <code>net_bare.NetStack</code> over <code>KernelNetDevice</code>, seeds loopback ARP, and binds the default UDP socket.</li>
+        </ol>
+
+        <h2>3. PAL-47 Contract &amp; Domain-Grouped v2.0 Syscalls</h2>
+        <p>Upper runtimes interact with the kernel through two zero-GC interfaces: v2.0 domain-grouped syscalls (<code>SYSCALL_ABI_VERSION = 0x0002_0000</code>, high-byte domains <code>0x00xx</code> Mem through <code>0x60xx</code> Gfx) and the 47-symbol <code>PAL-47</code> contract shell (<code>PAL_ABI_VERSION = 1</code>). Unimplemented PAL symbols fail closed with POSIX-aligned <code>LIN_PAL_ERR_UNSUPPORTED = -38</code>:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>PAL Tier</th>
+                <th>Symbol IDs</th>
+                <th>Wired in 0.2.1</th>
+                <th>Reserved (<code>-38</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Tier 0 · Core</strong></td>
+                <td><code>0..9</code> (10)</td>
+                <td>9: <code>alloc</code>, <code>free</code>, <code>clock_mono_ns</code>, <code>clock_wall_ns</code>, <code>sleep_ns</code>, <code>random_bytes</code>, <code>console_write</code>, <code>console_read</code>, <code>abort</code></td>
+                <td>1: <code>realloc</code></td>
+              </tr>
+              <tr>
+                <td><strong>Tier 1 · FS</strong></td>
+                <td><code>10..20</code> (11)</td>
+                <td><strong>11 / 11</strong>: <code>open</code>, <code>read</code>, <code>write</code>, <code>close</code>, <code>stat</code>, <code>mkdir</code>, <code>mkdir_all</code>, <code>unlink</code>, <code>rename</code>, <code>readdir</code>, <code>sync</code></td>
+                <td>0</td>
+              </tr>
+              <tr>
+                <td><strong>Tier 2 · Process</strong></td>
+                <td><code>21..29</code> (9)</td>
+                <td>5: <code>getpid</code>, <code>exit</code>, <code>spawn</code>, <code>kill</code>, <code>getcwd</code></td>
+                <td>4: <code>wait</code>, <code>getenv</code>, <code>chdir</code>, <code>args</code></td>
+              </tr>
+              <tr>
+                <td><strong>Tier 3 · Threads</strong></td>
+                <td><code>30..36</code> (7)</td>
+                <td>3: <code>thread_spawn</code>, <code>thread_yield</code>, <code>thread_current_id</code></td>
+                <td>4: <code>thread_join</code>, <code>mutex_lock</code>, <code>mutex_unlock</code>, <code>futex_wait_wake</code></td>
+              </tr>
+              <tr>
+                <td><strong>Tier 4 · Net</strong></td>
+                <td><code>37..46</code> (10)</td>
+                <td>2: <code>sendto</code>, <code>recvfrom</code></td>
+                <td>8: <code>socket</code>, <code>bind</code>, <code>listen</code>, <code>accept</code>, <code>connect</code>, <code>send</code>, <code>recv</code>, <code>close</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>4. Capability, W^X &amp; Uaccess Isolation Guarantees</h2>
+        <ul>
+          <li><strong>W^X &amp; Guard Pages</strong>: <code>PageTable</code> rejects writable+executable mappings by default (<code>OsErrorKind.WxViolation</code> &rarr; <code>LIN_PAL_ERR_PERM</code>) and traps any access to guard pages (<code>GuardPageFault</code> &rarr; <code>LIN_PAL_ERR_FAULT</code>).</li>
+          <li><strong>Atomic Fail-Closed Uaccess</strong>: <code>ValidateUserRange</code>, <code>CopyFromUser</code>, and <code>CopyToUser</code> reject the null page <code>[0x0000, 0x1000)</code>, kernel-half addresses above <code>USER_ADDR_MAX_48</code> / <code>USER_ADDR_MAX_SV39</code>, wraparound lengths, unmapped pages, and read-only writes <em>before</em> mutating any destination byte.</li>
+          <li><strong>Attenuated Capability Grants</strong>: <code>HandleTable</code> enforces <code>CAP_RIGHT_READ | WRITE | EXEC | GRANT | REVOKE</code>, forbids privilege escalation on grant, cascades revocation across derived handles, and clears all handles for an exiting PID via <code>CloseAllForOwner</code>.</li>
+          <li><strong>Path Traversal &amp; Quota Defense</strong>: <code>NormalizeLongPath</code> in <code>TmpFs</code> and VFS path normalization reject relative paths, <code>..</code> traversal, backslashes, and NUL/control bytes while enforcing node and byte-arena quotas.</li>
+        </ul>
+
+        <h2>5. Run the 4-Arch <code>--bare</code> &amp; Host Verification Suite</h2>
+        <p>Run the full software-state <code>S-ready</code> verification matrix locally with <strong>Lin &ge; 0.22.0</strong>:</p>
+        <div class="code-win">
+          <div class="code-head">
+            <span>4-Arch Bare-Metal Static Checks, Tests &amp; Benchmarks</span>
+            <button class="code-copy" type="button" data-copy="lin fmt --check
+lin check --bare --target x86_64-none --deny-warnings
+lin check --bare --target aarch64-none --deny-warnings
+lin check --bare --target riscv64-none --deny-warnings
+lin check --bare --target loongarch64-none --deny-warnings
+lin test --no-cache
+lin test --no-cache --opt speed
+lin test --no-cache --race
+lin bench --opt speed --time 100ms --samples 3 ."><span data-copy-label>Copy</span></button>
+          </div>
+          <pre class="code-pre"><code># Format &amp; 4-architecture freestanding bare-metal checks (0 warnings)
+lin fmt --check
+lin check --bare --target x86_64-none --deny-warnings
+lin check --bare --target aarch64-none --deny-warnings
+lin check --bare --target riscv64-none --deny-warnings
+lin check --bare --target loongarch64-none --deny-warnings
+
+# Native host unit, fault-isolation &amp; data-race suites
+lin test --no-cache
+lin test --no-cache --opt speed
+lin test --no-cache --race
+
+# Zero-allocation microbenchmarks (Lin 0.22.0)
+lin bench --opt speed --time 100ms --samples 3 .</code></pre>
+        </div>
+
+        <h2>Next Steps</h2>
+        <ul>
+          <li><a href="../../vs/linux-sel4-toy-os/">Compare lin-os 0.2.1 vs Linux, seL4, and Toy OSes</a></li>
+          <li><a href="../../">Back to lin-os Home (Interactive PAL-47 Explorer)</a> &middot; <a href="../../zh/">简体中文官网</a></li>
+          <li><a href="../../llms.txt">Read llms.txt (LLM Quick Index)</a></li>
+        </ul>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span>lin-os v0.2.1 &middot; Clean-Room Apache-2.0 &middot; Lin Programming Language</span>
+        <span><a href="../../">Home</a> &middot; <a href="../../zh/">中文</a> &middot; <a href="../../vs/linux-sel4-toy-os/">vs Linux / seL4</a></span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../../index.js" defer></script>
+</body>
+</html>

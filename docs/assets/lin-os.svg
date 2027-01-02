@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="linos-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0891b2"/>
+      <stop offset="100%" stop-color="#0369a1"/>
+    </linearGradient>
+    <linearGradient id="linos-glow" x1="16" y1="14" x2="48" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67e8f9"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="15" fill="url(#linos-bg)"/>
+  <rect x="5.5" y="5.5" width="53" height="53" rx="13.5" stroke="#67e8f9" stroke-opacity="0.35" stroke-width="1.5"/>
+  <!-- Layered 6-layer DAG microkernel core -->
+  <path d="M32 13L50 22.5L32 32L14 22.5L32 13Z" fill="#ecfeff" fill-opacity="0.96"/>
+  <path d="M14 29.5L32 39L50 29.5" stroke="url(#linos-glow)" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M14 37.5L32 47L50 37.5" stroke="#cffafe" stroke-opacity="0.88" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M19 45.5L32 52.5L45 45.5" stroke="#67e8f9" stroke-opacity="0.65" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Core capability ring indicator -->
+  <circle cx="32" cy="22.5" r="3.4" fill="#0891b2"/>
+</svg>

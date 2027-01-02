@@ -1,0 +1,59 @@
+# lin-os 0.2.1 — LLM Quick Index (Lin Programming Language, Lin >= 0.22.0)
+
+> Clean-room Apache-2.0 pure-Lin zero-GC microkernel OS and unikernel skeleton (`lin-community/lin-os`).
+> 100% `@file:NoGC` across all 29 non-test kernel modules, `0` `unsafe`, `0` import cycles, `0` external C/FFI dependencies.
+> Official Docs: https://lin-community.github.io/lin-os/
+
+## Honest Hardware Gap & Verification Scope (Software-State `S-ready`)
+- **Verified (Software-State `S-ready`)**: All 6 acyclic kernel layers compile cleanly (`0` warnings) across 4 bare-metal targets (`x86_64-none`, `aarch64-none`, `riscv64-none`, `loongarch64-none`), pass native host unit/fault/race tests (`default`, `--opt speed`, `--race`), and pass a `63s` (`>= 60 s`) deterministic 8-worker concurrent host simulation & fault-injection stress harness (`0` unexpected errors, `0` leaks).
+- **Explicitly Unverified Hardware & Soak Gaps**: Real bare-metal / UEFI / QEMU 4+1 hardware boot, hardware interrupt controller delivery (APIC / GIC / PLIC / EXTIOI), real hardware MMU page-table walks, and a 24-hour `x86_64-linux` soak test have **NOT** yet been executed in `0.2.1`.
+- **Clean-Room Provenance**: 100% original Apache-2.0 pure-Lin zero-GC implementation.
+
+## Install (`lin.toml`)
+```toml
+[dependencies]
+lin_os = { pkg = "lin-community/lin-os", version = "^0.2.1" }
+fs_bare = { pkg = "lin-community/fs-bare", version = "^0.2.1" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.2.1" }
+rtos = { pkg = "lin-community/rtos", version = "^0.2.1" }
+```
+
+## 6-Layer Strictly Acyclic DAG Architecture (`0` Import Cycles, `0` `unsafe`)
+- **Facade (`src/lin_os.lin`)**: Root re-exports for all 6 layers.
+- **Layer 5 — `lin_os.kernel`** (`src/kernel/{syscall,pal,pal_dispatch,shell,kernel_shell,kernel_sys,kernel}.lin`): 6-stage `LinKernel.Boot`, domain-grouped v2.0 syscalls (`0x00xx` Mem, `0x10xx` VFS, `0x20xx` Proc/Thread, `0x30xx` Net, `0x40xx` IPC/Cap, `0x50xx` Dev/IRQ/DMA, `0x60xx` Gfx, `SYSCALL_ABI_VERSION = 0x0002_0000`), `PAL-47` contract shell, L0 rescue shell (`uname`, `mem`, `mm`, `ls`, `cat`, `write`, `netstat`, `ps`, `irq`, `bus`, `dmesg`, `halt`, `help`), integrating `rtos@0.2.1` + `net-bare@0.2.1`.
+- **Layer 4 — `lin_os.vfs`** (`src/vfs/{path,fd,tmpfs,vfs}.lin`): Capability-checked `FdTable`, `VfsRouter` mounting `fs-bare@0.2.1` COW filesystem at `/` plus `/dev/*` and `/proc/*`, and long-path (`512 B`) quota-enforced `TmpFs`.
+- **Layer 3 — `lin_os.drivers`** (`src/drivers/{uart,blk,nic}.lin`): `UartConsole`, RAM/VirtIO block (`KernelBlockDevice` -> `fs_bare.BlockDevice`), loopback/VirtIO NIC (`KernelNetDevice` -> `net_bare.NetDevice`).
+- **Layer 2 — `lin_os.cap` & `lin_os.hal`** (`src/cap/handle.lin`, `src/hal/{traits,shm_ring}.lin`): Per-process `HandleTable` (`64` slots, `R|W|X|GRANT|REVOKE`, monotonic grant attenuation, cascading revocation, `CloseAllForOwner`), HAL traits (`BlockDevice`, `NetDevice`, `VfsOps`, `DisplaySurface`, `MemoryDisplaySurface`), framed SPSC `ShmRing`.
+- **Layer 1 — `lin_os.mm`** (`src/mm/{frame,pagetable,pagetable_flags,pagetable_pool,slab,uaccess}.lin`): Dynamic coalescing `FrameAllocator` (runtime `AddManagedRegion`, fail-closed OOM), `PageTable` + `PtNodePool` (4-level 48-bit & RISC-V Sv39 39-bit, `64` inline + `256` external pool nodes, default W^X, guard pages, TLB flush tracking), `BumpAllocator` + `KernelSlab` + frame-backed 4-class `DynamicSlab` (`64 B`/`256 B`/`1024 B`/`4096 B` + `ReclaimEmptyPages`), atomic fail-closed `ValidateUserRange` / `CopyFromUser` / `CopyToUser`.
+- **Layer 0 — `lin_os.arch`** (`src/arch/{error,boot,trap,mmu,smp}.lin`): 4-arch (`X86_64`, `Aarch64`, `Riscv64`, `LoongArch64`) `BootInfo` (`64` mmap regions, `512 B` cmdline, ACPI/FDT/GOP, OTA A/B rollback slots), `MmuFlags` + `IommuDomain`, SMP `CpuLocal`/`IrqSpinLock`/`SmpTopology`, `64`-vector `TrapTable`.
+
+## PAL-47 Contract (`PAL_ABI_VERSION = 1`, `47` Symbols)
+- **Tier 0 Core (`0..9`, 10 symbols; 9 wired, 1 reserved)**: `alloc`, `free`, `clock_mono_ns`, `clock_wall_ns`, `sleep_ns`, `random_bytes`, `console_write`, `console_read`, `abort` (`realloc` returns `LIN_PAL_ERR_UNSUPPORTED = -38`).
+- **Tier 1 FS (`10..20`, 11 symbols; 11/11 wired)**: `open`, `read`, `write`, `close`, `stat`, `mkdir`, `mkdir_all`, `unlink`, `rename`, `readdir`, `sync`.
+- **Tier 2 Process (`21..29`, 9 symbols; 5 wired, 4 reserved)**: `getpid`, `exit`, `spawn`, `kill`, `getcwd` (`wait`, `getenv`, `chdir`, `args` reserved `-38`).
+- **Tier 3 Threads & Sync (`30..36`, 7 symbols; 3 wired, 4 reserved)**: `thread_spawn`, `thread_yield`, `thread_current_id` (`thread_join`, `mutex_lock`, `mutex_unlock`, `futex_wait_wake` reserved `-38`).
+- **Tier 4 Net (`37..46`, 10 symbols; 2 wired, 8 reserved)**: `sendto`, `recvfrom` (`socket`, `bind`, `listen`, `accept`, `connect`, `send`, `recv`, `close` reserved `-38`).
+
+## 4-Arch Bare-Metal & Host Verification Commands
+```bash
+lin check --bare --target x86_64-none --deny-warnings
+lin check --bare --target aarch64-none --deny-warnings
+lin check --bare --target riscv64-none --deny-warnings
+lin check --bare --target loongarch64-none --deny-warnings
+lin test --no-cache
+lin test --no-cache --opt speed
+lin test --no-cache --race
+```
+
+## Benchmarks (`Lin 0.22.0`, `aarch64-macos`, `--opt speed`)
+Measured with `lin bench --opt speed --time 100ms --samples 3 .`:
+- `BenchOsPageTableMapTranslateUnmap`: median `2.4 us` (mean `2.3 us`), `0 B/op`, `0 allocs/op`
+- `BenchOsSyscallDispatch`: median `23.1 us` (mean `23.3 us`), `0 B/op`, `0 allocs/op`
+- `BenchOsVfsReadWrite`: median `192.1 us` (mean `191.8 us`), `0 B/op`, `0 allocs/op`
+
+## Lin Syntax Anti-Hallucination Rules
+- File-level zero-GC pragma is `@file:NoGC` at the top of the file.
+- Functions use `fun` (never `fn`); methods/traits use `def T { ... }` / `def T: Trait { ... }` (never `impl`).
+- Fallible return types use `T ! E`, `.Ok(v)` / `.Err(e)`, and prefix `try expr` (never postfix `?`).
+- Inline struct literals separate fields with `;` or newlines: `DomainSyscallResp{ status: LIN_PAL_OK; value: 0 }`.
+- Loops use `for cond { ... }` (no `while` keyword); mutable bindings use `var` (never `let mut`).
