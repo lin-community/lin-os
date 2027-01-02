@@ -259,4 +259,25 @@ def TrapTable {
 		}
 		self.vectors[vector as I64].hitCount
 	}
+
+	/// Returns the descriptor entry for `vector` (or an empty entry if out of range).
+	pub fun VectorInfo(self, vector: U32) -> TrapVectorEntry {
+		if vector as I64 >= MAX_TRAP_VECTORS {
+			return TrapVectorEntry.Empty()
+		}
+		self.vectors[vector as I64]
+	}
+
+	/// Returns the number of registered trap/IRQ vectors.
+	pub fun RegisteredVectorCount(self) -> I64 {
+		var n: I64 = 0
+		var i: I64 = 0
+		for i < MAX_TRAP_VECTORS {
+			if self.vectors[i].registered {
+				n += 1
+			}
+			i += 1
+		}
+		n
+	}
 }

@@ -1,0 +1,453 @@
+//! Clean-room 47-symbol Platform Abstraction Layer (`PAL-47`) contract shell for `lin-os`
+//! (`Tier 0`: 10 + `FS`: 11 + `Process`: 9 + `Threads`: 7 + `Net`: 10 = `47` symbols) (`@file:NoGC`, `0` unsafe, Layer 5).
+@file:NoGC
+
+import lin_os.arch
+
+/// PAL contract ABI version.
+pub const PAL_ABI_VERSION: U32 = 1u32
+
+/// Total symbols defined in the Lin PAL-47 contract (`10 + 11 + 9 + 7 + 10 = 47`).
+pub const PAL_SYMBOL_COUNT: I64 = 47
+
+/// PAL tier identifiers.
+pub const PAL_TIER_CORE: U8 = 0u8
+pub const PAL_TIER_FS: U8 = 1u8
+pub const PAL_TIER_PROC: U8 = 2u8
+pub const PAL_TIER_THREADS: U8 = 3u8
+pub const PAL_TIER_NET: U8 = 4u8
+
+/// Standardized POSIX-aligned negative PAL status codes.
+pub const LIN_PAL_OK: I32 = 0i32
+pub const LIN_PAL_ERR_NOENT: I32 = -2i32
+pub const LIN_PAL_ERR_IO: I32 = -5i32
+pub const LIN_PAL_ERR_BADF: I32 = -9i32
+pub const LIN_PAL_ERR_NOMEM: I32 = -12i32
+pub const LIN_PAL_ERR_PERM: I32 = -13i32
+pub const LIN_PAL_ERR_FAULT: I32 = -14i32
+pub const LIN_PAL_ERR_EXIST: I32 = -17i32
+pub const LIN_PAL_ERR_INVALID: I32 = -22i32
+pub const LIN_PAL_ERR_MFILE: I32 = -24i32
+pub const LIN_PAL_ERR_RANGE: I32 = -34i32
+pub const LIN_PAL_ERR_UNSUPPORTED: I32 = -38i32
+
+// --- Tier 0: Core / Alloc / Time / Console (10 symbols: 0..9) ---
+pub const PAL_ALLOC: U16 = 0u16
+pub const PAL_REALLOC: U16 = 1u16
+pub const PAL_FREE: U16 = 2u16
+pub const PAL_CLOCK_MONO_NS: U16 = 3u16
+pub const PAL_CLOCK_WALL_NS: U16 = 4u16
+pub const PAL_SLEEP_NS: U16 = 5u16
+pub const PAL_RANDOM_BYTES: U16 = 6u16
+pub const PAL_CONSOLE_WRITE: U16 = 7u16
+pub const PAL_CONSOLE_READ: U16 = 8u16
+pub const PAL_ABORT: U16 = 9u16
+
+// --- Tier 1: Filesystem (11 symbols: 10..20) ---
+pub const PAL_FS_OPEN: U16 = 10u16
+pub const PAL_FS_READ: U16 = 11u16
+pub const PAL_FS_WRITE: U16 = 12u16
+pub const PAL_FS_CLOSE: U16 = 13u16
+pub const PAL_FS_STAT: U16 = 14u16
+pub const PAL_FS_MKDIR: U16 = 15u16
+pub const PAL_FS_MKDIR_ALL: U16 = 16u16
+pub const PAL_FS_UNLINK: U16 = 17u16
+pub const PAL_FS_RENAME: U16 = 18u16
+pub const PAL_FS_READDIR: U16 = 19u16
+pub const PAL_FS_SYNC: U16 = 20u16
+
+// --- Tier 2: Process (9 symbols: 21..29) ---
+pub const PAL_PROC_GETPID: U16 = 21u16
+pub const PAL_PROC_EXIT: U16 = 22u16
+pub const PAL_PROC_SPAWN: U16 = 23u16
+pub const PAL_PROC_WAIT: U16 = 24u16
+pub const PAL_PROC_KILL: U16 = 25u16
+pub const PAL_PROC_GETENV: U16 = 26u16
+pub const PAL_PROC_GETCWD: U16 = 27u16
+pub const PAL_PROC_CHDIR: U16 = 28u16
+pub const PAL_PROC_ARGS: U16 = 29u16
+
+// --- Tier 3: Threads & Sync (7 symbols: 30..36) ---
+pub const PAL_THREAD_SPAWN: U16 = 30u16
+pub const PAL_THREAD_JOIN: U16 = 31u16
+pub const PAL_THREAD_YIELD: U16 = 32u16
+pub const PAL_THREAD_CURRENT_ID: U16 = 33u16
+pub const PAL_MUTEX_LOCK: U16 = 34u16
+pub const PAL_MUTEX_UNLOCK: U16 = 35u16
+pub const PAL_FUTEX_WAIT_WAKE: U16 = 36u16
+
+// --- Tier 4: Networking (10 symbols: 37..46) ---
+pub const PAL_NET_SOCKET: U16 = 37u16
+pub const PAL_NET_BIND: U16 = 38u16
+pub const PAL_NET_LISTEN: U16 = 39u16
+pub const PAL_NET_ACCEPT: U16 = 40u16
+pub const PAL_NET_CONNECT: U16 = 41u16
+pub const PAL_NET_SEND: U16 = 42u16
+pub const PAL_NET_RECV: U16 = 43u16
+pub const PAL_NET_SENDTO: U16 = 44u16
+pub const PAL_NET_RECVFROM: U16 = 45u16
+pub const PAL_NET_CLOSE: U16 = 46u16
+
+/// Metadata descriptor for a single PAL-47 contract symbol.
+pub struct PalSymbolDesc {
+	pub id: U16
+	pub tier: U8
+	pub name: String
+	pub implemented: Bool
+}
+
+/// Returns the number of symbols belonging to PAL tier `0..4`.
+pub fun PalTierCount(tier: U8) -> I64 {
+	match tier {
+		0u8 => 10
+		1u8 => 11
+		2u8 => 9
+		3u8 => 7
+		4u8 => 10
+		_ => 0
+	}
+}
+
+/// Maps any kernel `arch.OsError` to its canonical negative `LIN_PAL_ERR_*` status code.
+pub fun MapOsErrorToPalStatus(err: arch.OsError) -> I32 {
+	match err.kind {
+		.NotFound => LIN_PAL_ERR_NOENT
+		.AlreadyExists => LIN_PAL_ERR_EXIST
+		.BadFd => LIN_PAL_ERR_BADF
+		.TooManyOpenFiles => LIN_PAL_ERR_MFILE
+		.OutOfMemory => LIN_PAL_ERR_NOMEM
+		.PermissionDenied | .CapDenied | .CapRevoked | .WxViolation | .PathTraversal => LIN_PAL_ERR_PERM
+		.InvalidUserPtr | .GuardPageFault | .NotMapped | .AlignmentFault => LIN_PAL_ERR_FAULT
+		.OutOfRange | .BufferTooSmall => LIN_PAL_ERR_RANGE
+		.Unsupported => LIN_PAL_ERR_UNSUPPORTED
+		.DeviceError | .FsError | .NetError => LIN_PAL_ERR_IO
+		_ => LIN_PAL_ERR_INVALID
+	}
+}
+
+/// Looks up the canonical PAL-47 symbol descriptor for `id` (`0..46`).
+pub fun PalSymbolInfo(id: U16) -> PalSymbolDesc ! arch.OsError {
+	if id <= 9u16 {
+		return .Ok(PalTier0Info(id))
+	}
+	if id <= 20u16 {
+		return .Ok(PalFsInfo(id))
+	}
+	if id <= 29u16 {
+		return .Ok(PalProcInfo(id))
+	}
+	if id <= 36u16 {
+		return .Ok(PalThreadInfo(id))
+	}
+	if id <= 46u16 {
+		return .Ok(PalNetInfo(id))
+	}
+	.Err(arch.NewOsError(.Unsupported, "lin-os.kernel: unknown PAL symbol ID"))
+}
+
+fun PalTier0Info(id: U16) -> PalSymbolDesc {
+	match id {
+		0u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_CORE
+			name: "lin_pal_alloc"
+			implemented: true
+		}
+		1u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_CORE
+			name: "lin_pal_realloc"
+			implemented: false
+		}
+		2u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_CORE
+			name: "lin_pal_free"
+			implemented: true
+		}
+		3u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_CORE
+			name: "lin_pal_clock_mono_ns"
+			implemented: true
+		}
+		4u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_CORE
+			name: "lin_pal_clock_wall_ns"
+			implemented: true
+		}
+		5u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_CORE
+			name: "lin_pal_sleep_ns"
+			implemented: true
+		}
+		6u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_CORE
+			name: "lin_pal_random_bytes"
+			implemented: true
+		}
+		7u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_CORE
+			name: "lin_pal_console_write"
+			implemented: true
+		}
+		8u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_CORE
+			name: "lin_pal_console_read"
+			implemented: true
+		}
+		_ => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_CORE
+			name: "lin_pal_abort"
+			implemented: true
+		}
+	}
+}
+
+fun PalFsInfo(id: U16) -> PalSymbolDesc {
+	match id {
+		10u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_FS
+			name: "lin_pal_fs_open"
+			implemented: true
+		}
+		11u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_FS
+			name: "lin_pal_fs_read"
+			implemented: true
+		}
+		12u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_FS
+			name: "lin_pal_fs_write"
+			implemented: true
+		}
+		13u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_FS
+			name: "lin_pal_fs_close"
+			implemented: true
+		}
+		14u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_FS
+			name: "lin_pal_fs_stat"
+			implemented: true
+		}
+		15u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_FS
+			name: "lin_pal_fs_mkdir"
+			implemented: true
+		}
+		16u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_FS
+			name: "lin_pal_fs_mkdir_all"
+			implemented: true
+		}
+		17u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_FS
+			name: "lin_pal_fs_unlink"
+			implemented: true
+		}
+		18u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_FS
+			name: "lin_pal_fs_rename"
+			implemented: true
+		}
+		19u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_FS
+			name: "lin_pal_fs_readdir"
+			implemented: true
+		}
+		_ => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_FS
+			name: "lin_pal_fs_sync"
+			implemented: true
+		}
+	}
+}
+
+fun PalProcInfo(id: U16) -> PalSymbolDesc {
+	match id {
+		21u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_PROC
+			name: "lin_pal_proc_getpid"
+			implemented: true
+		}
+		22u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_PROC
+			name: "lin_pal_proc_exit"
+			implemented: true
+		}
+		23u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_PROC
+			name: "lin_pal_proc_spawn"
+			implemented: true
+		}
+		24u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_PROC
+			name: "lin_pal_proc_wait"
+			implemented: false
+		}
+		25u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_PROC
+			name: "lin_pal_proc_kill"
+			implemented: true
+		}
+		26u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_PROC
+			name: "lin_pal_proc_getenv"
+			implemented: false
+		}
+		27u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_PROC
+			name: "lin_pal_proc_getcwd"
+			implemented: true
+		}
+		28u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_PROC
+			name: "lin_pal_proc_chdir"
+			implemented: false
+		}
+		_ => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_PROC
+			name: "lin_pal_proc_args"
+			implemented: false
+		}
+	}
+}
+
+fun PalThreadInfo(id: U16) -> PalSymbolDesc {
+	match id {
+		30u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_THREADS
+			name: "lin_pal_thread_spawn"
+			implemented: true
+		}
+		31u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_THREADS
+			name: "lin_pal_thread_join"
+			implemented: false
+		}
+		32u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_THREADS
+			name: "lin_pal_thread_yield"
+			implemented: true
+		}
+		33u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_THREADS
+			name: "lin_pal_thread_current_id"
+			implemented: true
+		}
+		34u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_THREADS
+			name: "lin_pal_mutex_lock"
+			implemented: false
+		}
+		35u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_THREADS
+			name: "lin_pal_mutex_unlock"
+			implemented: false
+		}
+		_ => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_THREADS
+			name: "lin_pal_futex_wait_wake"
+			implemented: false
+		}
+	}
+}
+
+fun PalNetInfo(id: U16) -> PalSymbolDesc {
+	match id {
+		37u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_NET
+			name: "lin_pal_net_socket"
+			implemented: false
+		}
+		38u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_NET
+			name: "lin_pal_net_bind"
+			implemented: false
+		}
+		39u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_NET
+			name: "lin_pal_net_listen"
+			implemented: false
+		}
+		40u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_NET
+			name: "lin_pal_net_accept"
+			implemented: false
+		}
+		41u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_NET
+			name: "lin_pal_net_connect"
+			implemented: false
+		}
+		42u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_NET
+			name: "lin_pal_net_send"
+			implemented: false
+		}
+		43u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_NET
+			name: "lin_pal_net_recv"
+			implemented: false
+		}
+		44u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_NET
+			name: "lin_pal_net_sendto"
+			implemented: true
+		}
+		45u16 => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_NET
+			name: "lin_pal_net_recvfrom"
+			implemented: true
+		}
+		_ => PalSymbolDesc{
+			id: id
+			tier: PAL_TIER_NET
+			name: "lin_pal_net_close"
+			implemented: false
+		}
+	}
+}

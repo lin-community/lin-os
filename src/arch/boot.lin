@@ -1,21 +1,29 @@
-//! Architecture boot information descriptors (`BootInfo`, memory map, framebuffer, serial UART)
-//! for UEFI, x86_64, AArch64, and RISC-V freestanding targets (`@file:NoGC`).
+//! Architecture boot information descriptors (`BootInfo`, memory map, framebuffer, serial UART,
+//! ACPI/FDT, and OTA A/B boot slots) for UEFI, x86_64, AArch64, RISC-V, and LoongArch64
+//! freestanding targets (`@file:NoGC`).
 @file:NoGC
 
 /// Magic header identifying a validated `lin-os` boot information block (`"LINOSBOT"`).
 pub const BOOT_INFO_MAGIC: U64 = 0x4C494E4F_53424F54u64
 
-/// Maximum physical memory map entries captured from firmware (UEFI / DTB / Multiboot2).
+/// Primary physical memory map capacity kept in `BootInfo.memRegions` (0.1.x compatible).
 pub const MAX_BOOT_MEM_REGIONS: I64 = 16
 
-/// Maximum kernel command-line length in bytes.
+/// Total physical memory map capacity across primary + extended overflow regions (`16 + 48`).
+pub const MAX_EXT_BOOT_MEM_REGIONS: I64 = 64
+
+/// Primary kernel command-line capacity kept in `BootInfo.cmdline` (0.1.x compatible).
 pub const MAX_CMDLINE_LEN: I64 = 128
+
+/// Extended kernel command-line capacity across primary + overflow buffer (`128 + 384`).
+pub const MAX_EXT_CMDLINE_LEN: I64 = 512
 
 /// Target CPU instruction set architecture.
 pub enum ArchKind {
 	X86_64
 	Aarch64
 	Riscv64
+	LoongArch64
 }
 
 def ArchKind: Eq, ToString {
@@ -24,6 +32,7 @@ def ArchKind: Eq, ToString {
 			.X86_64 => 0u8
 			.Aarch64 => 1u8
 			.Riscv64 => 2u8
+			.LoongArch64 => 3u8
 		}
 	}
 
@@ -36,10 +45,11 @@ def ArchKind: Eq, ToString {
 			.X86_64 => "x86_64"
 			.Aarch64 => "aarch64"
 			.Riscv64 => "riscv64"
+			.LoongArch64 => "loongarch64"
 		}
 	}
 
-	/// Returns the number of virtual page-table walk levels (`4` for x86_64/AArch64, `3` for RISC-V Sv39).
+	/// Returns the number of virtual page-table walk levels (`4` for x86_64/AArch64/LoongArch64, `3` for RISC-V Sv39).
 	pub fun PageTableLevels(self) -> I64 {
 		match self {
 			.Riscv64 => 3
@@ -126,6 +136,29 @@ def MemoryMapEntry {
 	}
 }
 
+/// UEFI GOP pixel layout classification.
+pub enum GopPixelFormat {
+	Rgb888
+	Bgr888
+	Bitmask
+	BltOnly
+}
+
+def GopPixelFormat: Eq {
+	pub fun Code(self) -> U8 {
+		match self {
+			.Rgb888 => 0u8
+			.Bgr888 => 1u8
+			.Bitmask => 2u8
+			.BltOnly => 3u8
+		}
+	}
+
+	pub fun Eq(self, other: GopPixelFormat) -> Bool {
+		self.Code() == other.Code()
+	}
+}
+
 /// Linear graphics framebuffer descriptor provided by UEFI GOP or platform firmware.
 pub struct FramebufferInfo {
 	pub present: Bool
@@ -157,6 +190,66 @@ def FramebufferInfo {
 			stride: stride
 			bitsPerPixel: bpp
 		}
+	}
+}
+
+/// A/B OTA firmware/image boot slot state for atomic rollback-safe upgrades.
+pub struct OtaBootSlot {
+	pub activeSlot: U8
+	pub fallbackSlot: U8
+	pub tryBoot: Bool
+	pub bootAttempts: U8
+	pub maxAttempts: U8
+	pub committed: Bool
+}
+
+def OtaBootSlot {
+	/// Default healthy Slot A boot state.
+	pub fun Default() -> OtaBootSlot {
+		OtaBootSlot{
+			activeSlot: 0u8
+			fallbackSlot: 1u8
+			tryBoot: false
+			bootAttempts: 0u8
+			maxAttempts: 3u8
+			committed: true
+		}
+	}
+
+	/// Transitions to candidate `nextSlot` (`0` = A, `1` = B) in unconfirmed try-boot mode.
+	pub fun BeginTryBoot(var self, nextSlot: U8) -> Unit ! OsError {
+		if nextSlot > 1u8 {
+			return .Err(NewOsError(.InvalidInput, "lin-os.arch: OTA slot must be 0 (A) or 1 (B)"))
+		}
+		self.fallbackSlot = self.activeSlot
+		self.activeSlot = nextSlot
+		self.tryBoot = true
+		self.bootAttempts = 1u8
+		self.committed = false
+		.Ok(.())
+	}
+
+	/// Marks the active slot healthy and clears try-boot rollback state.
+	pub fun CommitCurrent(var self) {
+		self.tryBoot = false
+		self.bootAttempts = 0u8
+		self.committed = true
+	}
+
+	/// Records a failed boot attempt and rolls back to `fallbackSlot` once `maxAttempts` is exceeded.
+	pub fun RecordBootFailure(var self) -> Bool {
+		if !self.tryBoot {
+			return false
+		}
+		self.bootAttempts += 1u8
+		if self.bootAttempts > self.maxAttempts {
+			self.activeSlot = self.fallbackSlot
+			self.tryBoot = false
+			self.bootAttempts = 0u8
+			self.committed = true
+			return true
+		}
+		false
 	}
 }
 
@@ -193,6 +286,13 @@ def SerialDesc {
 				irqLine: 10u32
 				isMmio: true
 			}
+			.LoongArch64 => SerialDesc{
+				present: true
+				baseAddr: 0x1FE0_01E0u64
+				baudRate: 115200u32
+				irqLine: 2u32
+				isMmio: true
+			}
 		}
 	}
 }
@@ -214,25 +314,33 @@ pub struct BootInfo {
 	pub cmdline: Array[U8, 128]
 	pub acpiRsdpAddr: U64
 	pub dtbAddr: U64
+	pub gopFormat: GopPixelFormat
+	pub fdtSize: U64
+	pub acpiRevision: U8
+	pub cpuCount: U32
+	pub ota: OtaBootSlot
+	extRegionCount: I64
+	extRegions: Array[MemoryMapEntry, 48]
+	extCmdlineLen: I64
+	extCmdline: Array[U8, 384]
 }
 
 def BootInfo {
 	/// Builds a deterministic UEFI/DTB boot descriptor for `arch` with `ramBytes` of physical RAM
-	/// starting at `ramBase` (reserving the first 64 KiB for kernel image metadata).
+	/// starting at `ramBase` (reserving the first 32 KiB for kernel image metadata when >= 64 KiB).
 	pub fun Default(arch: ArchKind, ramBase: U64, ramBytes: U64) -> BootInfo {
 		let proto = match arch {
 			.X86_64 => BootProtocol.Uefi
 			.Aarch64 => BootProtocol.Uefi
 			.Riscv64 => BootProtocol.DeviceTree
+			.LoongArch64 => BootProtocol.Uefi
 		}
 		let hhdm = match arch {
 			.Riscv64 => 0xFFFF_FFC0_0000_0000u64
+			.LoongArch64 => 0x9000_0000_0000_0000u64
 			_ => 0xFFFF_8000_0000_0000u64
 		}
-		let kVirt = match arch {
-			.Riscv64 => 0xFFFF_FFFF_8000_0000u64
-			_ => 0xFFFF_FFFF_8000_0000u64
-		}
+		let kVirt = 0xFFFF_FFFF_8000_0000u64
 		let kSize = if ramBytes >= 65536u64 {
 			32768u64
 		} else {
@@ -264,12 +372,38 @@ def BootInfo {
 			cmdline: Array.Zero()
 			acpiRsdpAddr: 0u64
 			dtbAddr: 0u64
+			gopFormat: .Rgb888
+			fdtSize: 0u64
+			acpiRevision: 2u8
+			cpuCount: 1u32
+			ota: OtaBootSlot.Default()
+			extRegionCount: 0
+			extRegions: Array.Zero()
+			extCmdlineLen: 0
+			extCmdline: Array.Zero()
 		}
 	}
 
-	/// Appends a physical memory map entry with overflow and capacity validation.
+	/// Total number of physical memory map entries across primary and overflow tables (`0..64`).
+	pub fun RegionCount(self) -> I64 {
+		self.memRegionCount + self.extRegionCount
+	}
+
+	/// Returns memory map entry at `idx` (`0 <= idx < RegionCount()`), or `.Empty()` if out of range.
+	pub fun RegionAt(self, idx: I64) -> MemoryMapEntry {
+		if idx < 0 || idx >= self.RegionCount() {
+			return MemoryMapEntry.Empty()
+		}
+		if idx < MAX_BOOT_MEM_REGIONS {
+			return self.memRegions[idx]
+		}
+		self.extRegions[idx - MAX_BOOT_MEM_REGIONS]
+	}
+
+	/// Appends a physical memory map entry (up to `MAX_EXT_BOOT_MEM_REGIONS = 64`) with overflow validation.
 	pub fun AddRegion(var self, entry: MemoryMapEntry) -> Unit ! OsError {
-		if self.memRegionCount >= MAX_BOOT_MEM_REGIONS {
+		let total = self.RegionCount()
+		if total >= MAX_EXT_BOOT_MEM_REGIONS {
 			return .Err(NewOsError(.OutOfRange, "lin-os.arch: boot memory map full"))
 		}
 		if entry.length == 0u64 {
@@ -278,12 +412,17 @@ def BootInfo {
 		if entry.baseAddr > 0xFFFF_FFFF_FFFF_FFFFu64 - entry.length {
 			return .Err(NewOsError(.OutOfRange, "lin-os.arch: memory region address overflow"))
 		}
-		self.memRegions[self.memRegionCount] = entry
-		self.memRegionCount += 1
+		if self.memRegionCount < MAX_BOOT_MEM_REGIONS {
+			self.memRegions[self.memRegionCount] = entry
+			self.memRegionCount += 1
+		} else {
+			self.extRegions[self.extRegionCount] = entry
+			self.extRegionCount += 1
+		}
 		.Ok(.())
 	}
 
-	/// Sets the kernel boot command line (up to `MAX_CMDLINE_LEN` bytes).
+	/// Sets the kernel boot command line (up to `MAX_CMDLINE_LEN` bytes, 0.1.x compatible).
 	pub fun SetCmdline(var self, cmd: Slice[U8]) -> Unit ! OsError {
 		if cmd.Len() > MAX_CMDLINE_LEN {
 			return .Err(NewOsError(.InvalidInput, "lin-os.arch: cmdline exceeds 128 bytes"))
@@ -294,7 +433,48 @@ def BootInfo {
 			i += 1
 		}
 		self.cmdlineLen = cmd.Len()
+		self.extCmdlineLen = 0
 		.Ok(.())
+	}
+
+	/// Sets an extended kernel boot command line (up to `MAX_EXT_CMDLINE_LEN = 512` bytes).
+	pub fun SetExtendedCmdline(var self, cmd: Slice[U8]) -> Unit ! OsError {
+		if cmd.Len() > MAX_EXT_CMDLINE_LEN {
+			return .Err(NewOsError(.InvalidInput, "lin-os.arch: extended cmdline exceeds 512 bytes"))
+		}
+		let primary = if cmd.Len() <= MAX_CMDLINE_LEN {
+			cmd.Len()
+		} else {
+			MAX_CMDLINE_LEN
+		}
+		var i: I64 = 0
+		for i < primary {
+			self.cmdline[i] = cmd[i]
+			i += 1
+		}
+		self.cmdlineLen = primary
+		let extra = cmd.Len() - primary
+		i = 0
+		for i < extra {
+			self.extCmdline[i] = cmd[primary + i]
+			i += 1
+		}
+		self.extCmdlineLen = extra
+		.Ok(.())
+	}
+
+	/// Returns total command-line length across primary and extended buffers.
+	pub fun FullCmdlineLen(self) -> I64 {
+		self.cmdlineLen + self.extCmdlineLen
+	}
+
+	/// Copies the full command line into `dst`, returning bytes copied.
+	pub fun CopyCmdline(self, dst: Slice[U8]) -> I64 {
+		var pos = AppendBytes(dst, 0, self.cmdline.AsSlice()[0..self.cmdlineLen])
+		if self.extCmdlineLen > 0 {
+			pos = AppendBytes(dst, pos, self.extCmdline.AsSlice()[0..self.extCmdlineLen])
+		}
+		pos
 	}
 
 	/// Validates magic, region integrity, non-overlap, and presence of usable physical RAM.
@@ -302,29 +482,19 @@ def BootInfo {
 		if self.magic != BOOT_INFO_MAGIC {
 			return .Err(NewOsError(.InvalidInput, "lin-os.arch: invalid BootInfo magic"))
 		}
-		if self.memRegionCount <= 0 || self.memRegionCount > MAX_BOOT_MEM_REGIONS {
+		let total = self.RegionCount()
+		if self.memRegionCount < 0 || self.memRegionCount > MAX_BOOT_MEM_REGIONS ||
+				self.extRegionCount < 0 || total <= 0 || total > MAX_EXT_BOOT_MEM_REGIONS {
 			return .Err(NewOsError(.InvalidInput, "lin-os.arch: invalid memory region count"))
 		}
 		var usableTotal: U64 = 0u64
 		var i: I64 = 0
-		for i < self.memRegionCount {
-			let a = self.memRegions[i]
+		for i < total {
+			let a = self.RegionAt(i)
 			if a.length == 0u64 || a.baseAddr > 0xFFFF_FFFF_FFFF_FFFFu64 - a.length {
 				return .Err(NewOsError(.InvalidInput, "lin-os.arch: malformed memory region bounds"))
 			}
-			let aEnd = a.baseAddr + a.length
-			var j = i + 1
-			for j < self.memRegionCount {
-				let b = self.memRegions[j]
-				if b.length == 0u64 || b.baseAddr > 0xFFFF_FFFF_FFFF_FFFFu64 - b.length {
-					return .Err(NewOsError(.InvalidInput, "lin-os.arch: malformed memory region bounds"))
-				}
-				let bEnd = b.baseAddr + b.length
-				if a.baseAddr < bEnd && b.baseAddr < aEnd {
-					return .Err(NewOsError(.InvalidInput, "lin-os.arch: overlapping memory map regions"))
-				}
-				j += 1
-			}
+			try self.CheckNoOverlapAfter(i, a, total)
 			if a.kind == .Usable {
 				usableTotal += a.length
 			}
@@ -336,13 +506,32 @@ def BootInfo {
 		.Ok(.())
 	}
 
+	fun CheckNoOverlapAfter(self, idx: I64, a: MemoryMapEntry, total: I64) -> Unit ! OsError {
+		let aEnd = a.baseAddr + a.length
+		var j = idx + 1
+		for j < total {
+			let b = self.RegionAt(j)
+			if b.length == 0u64 || b.baseAddr > 0xFFFF_FFFF_FFFF_FFFFu64 - b.length {
+				return .Err(NewOsError(.InvalidInput, "lin-os.arch: malformed memory region bounds"))
+			}
+			let bEnd = b.baseAddr + b.length
+			if a.baseAddr < bEnd && b.baseAddr < aEnd {
+				return .Err(NewOsError(.InvalidInput, "lin-os.arch: overlapping memory map regions"))
+			}
+			j += 1
+		}
+		.Ok(.())
+	}
+
 	/// Returns total bytes across all `.Usable` memory regions.
 	pub fun TotalUsableBytes(self) -> U64 {
 		var total: U64 = 0u64
+		let n = self.RegionCount()
 		var i: I64 = 0
-		for i < self.memRegionCount {
-			if self.memRegions[i].kind == .Usable {
-				total += self.memRegions[i].length
+		for i < n {
+			let r = self.RegionAt(i)
+			if r.kind == .Usable {
+				total += r.length
 			}
 			i += 1
 		}
@@ -352,9 +541,10 @@ def BootInfo {
 	/// Returns total bytes across all firmware memory regions.
 	pub fun TotalMemoryBytes(self) -> U64 {
 		var total: U64 = 0u64
+		let n = self.RegionCount()
 		var i: I64 = 0
-		for i < self.memRegionCount {
-			total += self.memRegions[i].length
+		for i < n {
+			total += self.RegionAt(i).length
 			i += 1
 		}
 		total
@@ -364,9 +554,10 @@ def BootInfo {
 	pub fun LowestRamBase(self) -> U64 {
 		var found = false
 		var minBase: U64 = 0u64
+		let n = self.RegionCount()
 		var i: I64 = 0
-		for i < self.memRegionCount {
-			let r = self.memRegions[i]
+		for i < n {
+			let r = self.RegionAt(i)
 			if r.kind == .Usable || r.kind == .KernelImage {
 				if !found || r.baseAddr < minBase {
 					minBase = r.baseAddr

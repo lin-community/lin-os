@@ -1,0 +1,218 @@
+//! Hardware-neutral SMP per-CPU state (`CpuLocal`), IRQ-safe spinlock discipline (`IrqSpinLock`),
+//! and SMP CPU topology/TLB-shootdown coordination (`@file:NoGC`, Layer 0).
+@file:NoGC
+
+/// Maximum logical CPUs tracked in `SmpTopology`.
+pub const MAX_CPUS: I64 = 16
+
+/// Per-CPU local state block (replaces global mutable state on SMP systems).
+pub struct CpuLocal {
+	pub cpuId: U32
+	pub online: Bool
+	pub currentTid: I32
+	pub irqDepth: U32
+	pub preemptCount: U32
+	pub fpuOwnerTid: I32
+	pub tlbShootdowns: U64
+	pub ipiCount: U64
+}
+
+def CpuLocal {
+	/// Creates an offline `CpuLocal` slot for logical core `cpuId`.
+	pub fun New(cpuId: U32) -> CpuLocal {
+		CpuLocal{
+			cpuId: cpuId
+			online: false
+			currentTid: -1i32
+			irqDepth: 0u32
+			preemptCount: 0u32
+			fpuOwnerTid: -1i32
+			tlbShootdowns: 0u64
+			ipiCount: 0u64
+		}
+	}
+
+	/// Creates an online bootstrap CPU (`cpuId = 0`).
+	pub fun BootCpu() -> CpuLocal {
+		var cpu = CpuLocal.New(0u32)
+		cpu.online = true
+		cpu
+	}
+
+	/// Records entry into an interrupt handler on this CPU.
+	pub fun EnterIrq(var self) {
+		self.irqDepth += 1u32
+	}
+
+	/// Records exit from an interrupt handler on this CPU (clamped at 0).
+	pub fun ExitIrq(var self) -> Unit ! OsError {
+		if self.irqDepth == 0u32 {
+			return .Err(NewOsError(.InvalidState, "lin-os.arch: CpuLocal irqDepth underflow"))
+		}
+		self.irqDepth -= 1u32
+		.Ok(.())
+	}
+
+	/// Increments preemption disable count on this CPU.
+	pub fun DisablePreempt(var self) {
+		self.preemptCount += 1u32
+	}
+
+	/// Decrements preemption disable count on this CPU.
+	pub fun EnablePreempt(var self) -> Unit ! OsError {
+		if self.preemptCount == 0u32 {
+			return .Err(NewOsError(.InvalidState, "lin-os.arch: CpuLocal preemptCount underflow"))
+		}
+		self.preemptCount -= 1u32
+		.Ok(.())
+	}
+
+	/// Returns `true` when this CPU is online, outside IRQ context, and preemption is enabled.
+	pub fun CanPreempt(self) -> Bool {
+		self.online && self.irqDepth == 0u32 && self.preemptCount == 0u32
+	}
+
+	/// Records a remote TLB shootdown IPI processed by this CPU.
+	pub fun RecordTlbShootdown(var self) {
+		self.tlbShootdowns += 1u64
+		self.ipiCount += 1u64
+	}
+}
+
+/// IRQ-safe spinlock contract enforcing interrupt-disable before lock acquisition and
+/// fail-closed reentrant deadlock detection (zero unsafe, `@file:NoGC`).
+pub struct IrqSpinLock {
+	locked: Bool
+	ownerCpu: I32
+	savedIrqEnabled: Bool
+	pub acquires: U64
+	pub contentions: U64
+}
+
+def IrqSpinLock {
+	pub fun New() -> IrqSpinLock {
+		IrqSpinLock{
+			locked: false
+			ownerCpu: -1i32
+			savedIrqEnabled: false
+			acquires: 0u64
+			contentions: 0u64
+		}
+	}
+
+	pub fun IsLocked(self) -> Bool {
+		self.locked
+	}
+
+	pub fun OwnerCpu(self) -> I32 {
+		self.ownerCpu
+	}
+
+	/// Attempts to acquire the lock for `cpuId`, masking interrupts in `traps` on success.
+	/// Returns `false` (and increments `contentions`) if already held.
+	pub fun TryLock(var self, cpuId: U32, var traps: TrapTable) -> Bool {
+		if self.locked {
+			self.contentions += 1u64
+			return false
+		}
+		self.savedIrqEnabled = traps.interruptsEnabled
+		traps.DisableInterrupts()
+		self.locked = true
+		self.ownerCpu = cpuId as I32
+		self.acquires += 1u64
+		true
+	}
+
+	/// Acquires the lock for `cpuId` with fail-closed reentrancy/contention reporting.
+	pub fun Lock(var self, cpuId: U32, var traps: TrapTable) -> Unit ! OsError {
+		if self.locked && self.ownerCpu == cpuId as I32 {
+			self.contentions += 1u64
+			return .Err(NewOsError(.InvalidState, "lin-os.arch: recursive IrqSpinLock deadlock detected"))
+		}
+		if !self.TryLock(cpuId, var traps) {
+			return .Err(NewOsError(.InvalidState, "lin-os.arch: IrqSpinLock already held by another CPU"))
+		}
+		.Ok(.())
+	}
+
+	/// Releases the lock owned by `cpuId` and restores the saved IRQ enable state in `traps`.
+	pub fun Unlock(var self, cpuId: U32, var traps: TrapTable) -> Unit ! OsError {
+		if !self.locked {
+			return .Err(NewOsError(.InvalidState, "lin-os.arch: unlocking unheld IrqSpinLock"))
+		}
+		if self.ownerCpu != cpuId as I32 {
+			return .Err(NewOsError(.PermissionDenied, "lin-os.arch: IrqSpinLock unlocked by non-owner CPU"))
+		}
+		let restore = self.savedIrqEnabled
+		self.locked = false
+		self.ownerCpu = -1i32
+		self.savedIrqEnabled = false
+		if restore {
+			traps.EnableInterrupts()
+		}
+		.Ok(.())
+	}
+}
+
+/// Multi-core CPU topology and cross-CPU TLB shootdown coordinator.
+pub struct SmpTopology {
+	cpuCount: I64
+	pub cpus: Array[CpuLocal, 16]
+}
+
+def SmpTopology {
+	/// Initializes an SMP topology with `count` logical CPUs (`1..16`), bringing CPU 0 online.
+	pub fun New(count: I64) -> SmpTopology ! OsError {
+		if count <= 0 || count > MAX_CPUS {
+			return .Err(NewOsError(.OutOfRange, "lin-os.arch: SMP cpuCount out of range [1, 16]"))
+		}
+		var cpus: Array[CpuLocal, 16] = Array.Zero()
+		var i: I64 = 0
+		for i < MAX_CPUS {
+			cpus[i] = CpuLocal.New(i as U32)
+			i += 1
+		}
+		cpus[0].online = true
+		.Ok(SmpTopology{ cpuCount: count; cpus: cpus })
+	}
+
+	/// Brings secondary CPU `cpuId` online.
+	pub fun BringUpCpu(var self, cpuId: U32) -> Unit ! OsError {
+		let idx = cpuId as I64
+		if idx < 0 || idx >= self.cpuCount {
+			return .Err(NewOsError(.OutOfRange, "lin-os.arch: CPU ID out of topology range"))
+		}
+		self.cpus[idx].online = true
+		.Ok(.())
+	}
+
+	/// Broadcasts a TLB shootdown IPI to all other online CPUs, returning number of CPUs notified.
+	pub fun BroadcastTlbShootdown(var self, senderCpu: U32) -> I64 {
+		var notified: I64 = 0
+		var i: I64 = 0
+		for i < self.cpuCount {
+			if i != senderCpu as I64 && self.cpus[i].online {
+				self.cpus[i].RecordTlbShootdown()
+				notified += 1
+			}
+			i += 1
+		}
+		notified
+	}
+
+	pub fun CpuCount(self) -> I64 {
+		self.cpuCount
+	}
+
+	pub fun OnlineCount(self) -> I64 {
+		var n: I64 = 0
+		var i: I64 = 0
+		for i < self.cpuCount {
+			if self.cpus[i].online {
+				n += 1
+			}
+			i += 1
+		}
+		n
+	}
+}

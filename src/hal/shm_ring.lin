@@ -1,0 +1,176 @@
+//! Zero-GC shared-memory SPSC ring buffer contract (`ShmRing`) for kernel/userland
+//! driver IPC and framed message transport (`@file:NoGC`, `0` unsafe, Layer 2).
+@file:NoGC
+
+import lin_os.arch
+
+/// Magic tag identifying an initialized `ShmRing` header (`"SHMR"`).
+pub const SHM_RING_MAGIC: U32 = 0x5348_4D52u32
+
+/// Default and maximum byte capacity of an inline zero-GC `ShmRing`.
+pub const SHM_RING_CAP: I64 = 1024
+
+/// Minimum allowed `ShmRing` capacity in bytes.
+pub const SHM_RING_MIN_CAP: I64 = 16
+
+/// Framed message header size (2-byte little-endian payload length).
+const MSG_HDR_LEN: I64 = 2
+
+/// Deterministic zero-GC single-producer/single-consumer shared memory ring buffer.
+pub struct ShmRing {
+	pub magic: U32
+	capacity: I64
+	head: I64
+	len: I64
+	pub pushedMsgs: U64
+	pub poppedMsgs: U64
+	pub droppedMsgs: U64
+	pub pushedBytes: U64
+	pub poppedBytes: U64
+	buf: Array[U8, 1024]
+}
+
+def ShmRing {
+	/// Creates an empty `ShmRing` with default `SHM_RING_CAP` (`1024` bytes) capacity.
+	pub fun New() -> ShmRing {
+		ShmRing{
+			magic: SHM_RING_MAGIC
+			capacity: SHM_RING_CAP
+			head: 0
+			len: 0
+			pushedMsgs: 0u64
+			poppedMsgs: 0u64
+			droppedMsgs: 0u64
+			pushedBytes: 0u64
+			poppedBytes: 0u64
+			buf: Array.Zero()
+		}
+	}
+
+	/// Creates an empty `ShmRing` with bounded `capacity` (`16..1024` bytes).
+	pub fun WithCapacity(capacity: I64) -> ShmRing ! arch.OsError {
+		if capacity < SHM_RING_MIN_CAP || capacity > SHM_RING_CAP {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.hal: ShmRing capacity out of range [16, 1024]"))
+		}
+		var r = ShmRing.New()
+		r.capacity = capacity
+		.Ok(r)
+	}
+
+	pub fun Capacity(self) -> I64 {
+		self.capacity
+	}
+
+	pub fun Available(self) -> I64 {
+		self.len
+	}
+
+	pub fun FreeSpace(self) -> I64 {
+		self.capacity - self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun IsFull(self) -> Bool {
+		self.len >= self.capacity
+	}
+
+	/// Writes `src` atomically into the ring if space permits, else fails closed with `OutOfMemory`.
+	pub fun WriteBytes(var self, src: Slice[U8]) -> I64 ! arch.OsError {
+		let n = src.Len()
+		if n == 0 {
+			return .Ok(0)
+		}
+		if n > self.FreeSpace() {
+			self.droppedMsgs += 1u64
+			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.hal: ShmRing full"))
+		}
+		var i: I64 = 0
+		for i < n {
+			let idx = (self.head + self.len) % self.capacity
+			self.buf[idx] = src[i]
+			self.len += 1
+			i += 1
+		}
+		self.pushedBytes += n as U64
+		.Ok(n)
+	}
+
+	/// Peeks up to `dst.Len()` bytes without consuming them from the ring.
+	pub fun PeekBytes(self, dst: Slice[U8]) -> I64 {
+		let n = if dst.Len() < self.len {
+			dst.Len()
+		} else {
+			self.len
+		}
+		var i: I64 = 0
+		for i < n {
+			dst[i] = self.buf[(self.head + i) % self.capacity]
+			i += 1
+		}
+		n
+	}
+
+	/// Reads and consumes up to `dst.Len()` bytes from the ring.
+	pub fun ReadBytes(var self, dst: Slice[U8]) -> I64 {
+		let n = self.PeekBytes(dst)
+		self.head = (self.head + n) % self.capacity
+		self.len -= n
+		self.poppedBytes += n as U64
+		n
+	}
+
+	/// Pushes a length-prefixed IPC message (`[len_lo, len_hi, payload...]`) atomically.
+	/// Fails closed with `OutOfMemory` without partial writes if insufficient space remains.
+	pub fun PushMessage(var self, msg: Slice[U8]) -> Unit ! arch.OsError {
+		let n = msg.Len()
+		if n > self.capacity - MSG_HDR_LEN || n > 65535 {
+			self.droppedMsgs += 1u64
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.hal: message exceeds ShmRing capacity"))
+		}
+		if n + MSG_HDR_LEN > self.FreeSpace() {
+			self.droppedMsgs += 1u64
+			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.hal: ShmRing has insufficient space for message"))
+		}
+		var hdr: Array[U8, 2] = Array.Zero()
+		hdr[0] = (n & 0xFF) as U8
+		hdr[1] = ((n >> 8) & 0xFF) as U8
+		_ = try self.WriteBytes(hdr.AsSlice())
+		_ = try self.WriteBytes(msg)
+		self.pushedMsgs += 1u64
+		.Ok(.())
+	}
+
+	/// Pops the next length-prefixed IPC message into `dst`.
+	/// Returns `0` when empty; fails closed with `BufferTooSmall` (preserving message) if `dst` is too small.
+	pub fun PopMessage(var self, dst: Slice[U8]) -> I64 ! arch.OsError {
+		if self.len == 0 {
+			return .Ok(0)
+		}
+		if self.len < MSG_HDR_LEN {
+			return .Err(arch.NewOsError(.InvalidState, "lin-os.hal: truncated ShmRing message header"))
+		}
+		var hdr: Array[U8, 2] = Array.Zero()
+		_ = self.PeekBytes(hdr.AsSlice())
+		let msgLen = (hdr[0] as I64) | ((hdr[1] as I64) << 8)
+		if msgLen + MSG_HDR_LEN > self.len {
+			return .Err(arch.NewOsError(.InvalidState, "lin-os.hal: truncated ShmRing message body"))
+		}
+		if dst.Len() < msgLen {
+			return .Err(arch.NewOsError(.BufferTooSmall, "lin-os.hal: destination buffer smaller than ShmRing message"))
+		}
+		_ = self.ReadBytes(hdr.AsSlice())
+		let readLen = self.ReadBytes(dst[0..msgLen])
+		self.poppedMsgs += 1u64
+		.Ok(readLen)
+	}
+
+	/// Resets ring cursors and scrubs buffered bytes.
+	pub fun Reset(var self) {
+		arch.ZeroBytes(self.buf.AsSlice()[0..self.capacity])
+		self.head = 0
+		self.len = 0
+	}
+}

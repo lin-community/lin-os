@@ -115,6 +115,21 @@ fun MakeVirtualDirEntry(name: Slice[U8], inodeId: U32, kind: fs_bare.InodeKind) 
 	ent
 }
 
+fun PackTwoNames(a: Slice[U8], b: Slice[U8], delimiter: U8, dst: Slice[U8]) -> I64 ! arch.OsError {
+	let needed = a.Len() + 1 + b.Len() + 1
+	if dst.Len() == 0 {
+		return .Ok(needed)
+	}
+	if dst.Len() < needed {
+		return .Err(arch.NewOsError(.OutOfRange, "lin-os.vfs: ReadDirPacked buffer too small"))
+	}
+	var pos = arch.AppendBytes(dst, 0, a)
+	pos = arch.AppendByte(dst, pos, delimiter)
+	pos = arch.AppendBytes(dst, pos, b)
+	pos = arch.AppendByte(dst, pos, delimiter)
+	.Ok(pos)
+}
+
 /// Zero-GC Virtual Filesystem router directly mounting `fs_bare.FsBare` at `/` and providing
 /// virtual `/dev/*` and `/proc/*` namespaces with capability-checked FDs.
 pub struct VfsRouter {
@@ -349,6 +364,84 @@ def VfsRouter {
 			.Ok(_) => .Ok(.())
 			.Err(e) => .Err(MapFsError(e))
 		}
+	}
+
+	/// Creates a directory and all missing intermediate parents inside `fs-bare@0.2.0` rootfs.
+	pub fun MkdirAll(var self, var dev: drivers.KernelBlockDevice, rawPath: Slice[U8]) -> Unit ! arch.OsError {
+		let norm = try NormalizePath(rawPath)
+		if IsVirtualDir(norm) || ClassifyPath(norm) != .RootFs {
+			return .Err(arch.NewOsError(.AlreadyExists, "lin-os.vfs: cannot mkdir_all over virtual mountpoint"))
+		}
+		match self.rootfs.MkdirAll(var dev, norm.buf.AsSlice()[0..norm.len]) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapFsError(e))
+		}
+	}
+
+	/// Atomically renames a file or directory inside `fs-bare@0.2.0` rootfs.
+	pub fun Rename(
+		var self,
+		var dev: drivers.KernelBlockDevice,
+		oldRaw: Slice[U8],
+		newRaw: Slice[U8],
+	) -> Unit ! arch.OsError {
+		let oldNorm = try NormalizePath(oldRaw)
+		let newNorm = try NormalizePath(newRaw)
+		if IsVirtualDir(oldNorm) || IsVirtualDir(newNorm) ||
+				ClassifyPath(oldNorm) != .RootFs || ClassifyPath(newNorm) != .RootFs {
+			return .Err(arch.NewOsError(.PermissionDenied, "lin-os.vfs: cannot rename virtual node"))
+		}
+		let oldSlice = oldNorm.buf.AsSlice()[0..oldNorm.len]
+		let newSlice = newNorm.buf.AsSlice()[0..newNorm.len]
+		match self.rootfs.Rename(var dev, oldSlice, newSlice) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapFsError(e))
+		}
+	}
+
+	/// Flushes all pending metadata and data blocks to durable block storage (`fs-bare@0.2.0`).
+	pub fun Sync(self, var dev: drivers.KernelBlockDevice) -> Unit ! arch.OsError {
+		match self.rootfs.Sync(var dev) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapFsError(e))
+		}
+	}
+
+	/// Serializes direct child names delimited by `delimiter` into `dst` (PAL-47 `lin_pal_fs_readdir`
+	/// probe/fill contract: `dst.Len() == 0` returns required byte length without writing).
+	pub fun ReadDirPacked(self, rawPath: Slice[U8], delimiter: U8, dst: Slice[U8]) -> I64 ! arch.OsError {
+		let norm = try NormalizePath(rawPath)
+		if norm.Equals(b"/dev") {
+			return PackTwoNames(b"console", b"null", delimiter, dst)
+		}
+		if norm.Equals(b"/proc") {
+			return PackTwoNames(b"uptime", b"meminfo", delimiter, dst)
+		}
+		match self.rootfs.ReadDirPacked(norm.buf.AsSlice()[0..norm.len], delimiter, dst) {
+			.Ok(n) => .Ok(n)
+			.Err(e) => .Err(MapFsError(e))
+		}
+	}
+
+	/// Probes directory entry count and packed byte requirements via `fs-bare@0.2.0`.
+	pub fun ProbeDir(self, rawPath: Slice[U8]) -> fs_bare.DirProbe ! arch.OsError {
+		let norm = try NormalizePath(rawPath)
+		if norm.Equals(b"/dev") {
+			return .Ok(fs_bare.DirProbe{ entryCount: 2; totalNameBytes: 11; packedBytes: 13 })
+		}
+		if norm.Equals(b"/proc") {
+			return .Ok(fs_bare.DirProbe{ entryCount: 2; totalNameBytes: 13; packedBytes: 15 })
+		}
+		match self.rootfs.ProbeDir(norm.buf.AsSlice()[0..norm.len]) {
+			.Ok(p) => .Ok(p)
+			.Err(e) => .Err(MapFsError(e))
+		}
+	}
+
+	/// Returns direct child entry count for `rawPath` via `fs-bare@0.2.0`.
+	pub fun ReadDirCount(self, rawPath: Slice[U8]) -> I64 ! arch.OsError {
+		let p = try self.ProbeDir(rawPath)
+		.Ok(p.entryCount)
 	}
 
 	/// Removes a file or empty directory from the mounted `fs-bare` rootfs.

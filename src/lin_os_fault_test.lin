@@ -1,0 +1,249 @@
+//! Fault-injection and security boundary tests for `lin-os` 0.2.0:
+//! bad user pointers (`CopyFromUser`/`CopyToUser`), expandable page tables & OOM,
+//! W^X enforcement, dynamic >16 MiB frame allocator, `DynamicSlab` OOM/reclaim,
+//! and revoked/attenuated capability handles.
+@file:When(BuildTarget.IS_TEST)
+
+import lin_os.arch
+import lin_os.cap
+import lin_os.drivers
+import lin_os.kernel
+import lin_os.mm
+import net_bare
+import std.testing
+
+fun FaultExpectOk[T, E](res: T ! E) -> T where E: ToString {
+	match res {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+}
+
+@Test
+fun TestFaultUserAccessCopyFromAndToUser(t: ^testing.Test) {
+	let ptBox = box mm.PageTable.New(.FourLevel)
+	let backingBase = 0x0010_0000u64
+	let backing: Array[U8, 12288] = Array.Zero() // 3 physical 4 KiB frames
+	let userRw1 = 0x0000_0000_0040_0000u64
+	let userRw2 = 0x0000_0000_0040_1000u64
+	let userRo = 0x0000_0000_0040_2000u64
+	let guardVa = 0x0000_0000_0040_3000u64
+	let kernVa = 0xFFFF_FFFF_8000_0000u64
+
+	FaultExpectOk((*ptBox).MapPage(userRw1, backingBase, mm.PageFlags.UserRw()))
+	FaultExpectOk((*ptBox).MapPage(userRw2, backingBase + mm.PAGE_SIZE, mm.PageFlags.UserRw()))
+	FaultExpectOk((*ptBox).MapPage(userRo, backingBase + 2u64 * mm.PAGE_SIZE, mm.PageFlags.UserRo()))
+	FaultExpectOk((*ptBox).MapGuardPage(guardVa))
+	FaultExpectOk((*ptBox).MapPage(kernVa, backingBase, mm.PageFlags.KernelRw()))
+
+	// 1. Valid multi-page CopyToUser & CopyFromUser spanning userRw1 -> userRw2 boundary.
+	let msg = b"cross-page-user-payload-ok!"
+	let crossVa = userRw1 + mm.PAGE_SIZE - 10u64
+	t.Equal(FaultExpectOk(mm.CopyToUser(*ptBox, crossVa, backingBase, backing.AsSlice(), msg)), msg.Len())
+	let out: Array[U8, 27] = Array.Zero()
+	t.Equal(FaultExpectOk(mm.CopyFromUser(*ptBox, crossVa, backingBase, backing.AsSlice(), out.AsSlice())), msg.Len())
+	t.Assert(arch.BytesEq(out.AsSlice(), msg))
+
+	// 2. Reject null page pointers (0x0 and 0x200).
+	match mm.ValidateUserRange(*ptBox, 0u64, 16, .Read) {
+		.Ok(_) => panic "expected null pointer rejection"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.InvalidUserPtr)
+	}
+	match mm.ValidateUserRange(*ptBox, 0x200u64, 8, .Write) {
+		.Ok(_) => panic "expected low null-page rejection"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.InvalidUserPtr)
+	}
+
+	// 3. Reject kernel-half pointers & address wraparound overflow.
+	match mm.ValidateUserRange(*ptBox, kernVa, 16, .Read) {
+		.Ok(_) => panic "expected kernel-half pointer rejection"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.InvalidUserPtr)
+	}
+	match mm.ValidateUserRange(*ptBox, mm.USER_ADDR_MAX_48 - 4u64, 16, .Read) {
+		.Ok(_) => panic "expected boundary crossing rejection"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.InvalidUserPtr)
+	}
+
+	// 4. Reject unmapped page & guard page.
+	match mm.ValidateUserRange(*ptBox, 0x0000_0000_0050_0000u64, 8, .Read) {
+		.Ok(_) => panic "expected NotMapped error"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.NotMapped)
+	}
+	match mm.ValidateUserRange(*ptBox, guardVa, 8, .Write) {
+		.Ok(_) => panic "expected GuardPageFault error"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.GuardPageFault)
+	}
+
+	// 5. Atomic fail-closed CopyToUser across RW -> RO boundary: page 2 fails and page 1 stays untouched.
+	let sentinelVa = userRw2 + mm.PAGE_SIZE - 4u64
+	let beforeByte = backing[(mm.PAGE_SIZE * 2u64 - 4u64) as I64]
+	match mm.CopyToUser(*ptBox, sentinelVa, backingBase, backing.AsSlice(), b"12345678") {
+		.Ok(_) => panic "expected RO write denial across boundary"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.PermissionDenied)
+	}
+	t.Equal(backing[(mm.PAGE_SIZE * 2u64 - 4u64) as I64], beforeByte)
+}
+
+@Test
+fun TestFaultPageTableExpandablePoolOomAndWx(t: ^testing.Test) {
+	// 1. Allocate well beyond legacy MAX_PT_NODES = 12 using inline 64-node compact radix pool.
+	let ptBox = box mm.PageTable.New(.FourLevel)
+	var i: I64 = 0
+	for i < 20 {
+		// Space virtual addresses 2 MiB apart so each gets a distinct L0 leaf table node (> 20 nodes).
+		let va = 0x0000_0000_0020_0000u64 + i as U64 * 0x0020_0000u64
+		let pa = 0x0000_0000_1000_0000u64 + i as U64 * mm.PAGE_SIZE
+		FaultExpectOk((*ptBox).MapPage(va, pa, mm.PageFlags.UserRw()))
+		i += 1
+	}
+	t.Assert((*ptBox).UsedTableCount() > mm.MAX_PT_NODES)
+	t.Equal((*ptBox).MappedPageCount(), 20)
+	let trLast = FaultExpectOk((*ptBox).Translate(0x0000_0000_0020_0000u64 + 19u64 * 0x0020_0000u64 + 0x42u64))
+	t.Equal(trLast.physAddr, 0x0000_0000_1000_0000u64 + 19u64 * mm.PAGE_SIZE + 0x42u64)
+
+	// 2. W^X rejection via hardware-neutral MmuFlags -> WxViolation.
+	let badWx = arch.MmuFlags.FromBits(arch.MMU_READ | arch.MMU_WRITE | arch.MMU_EXEC | arch.MMU_USER)
+	t.Assert(!badWx.IsWxValid())
+	match (*ptBox).MapPageMmu(0x0000_0000_8000_0000u64, 0x0000_0000_2000_0000u64, badWx) {
+		.Ok(_) => panic "expected WxViolation"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.WxViolation)
+	}
+	match badWx.EncodeArchPte(.LoongArch64, 0x1000_0000u64) {
+		.Ok(_) => panic "expected WxViolation in arch PTE encoding"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.WxViolation)
+	}
+
+	// 3. Expandable PtNodePool spillover beyond inline limit + fail-closed OOM when external pool fills.
+	let pt2 = box mm.PageTable.New(.FourLevel)
+	FaultExpectOk((*pt2).SetInlineNodeLimit(6))
+	let poolBox = box FaultExpectOk(mm.PtNodePool.WithLimit(6))
+	var mapped: I64 = 0
+	var hitOom = false
+	var step: I64 = 0
+	for step < 20 {
+		let va = 0x0000_0000_0020_0000u64 + step as U64 * 0x0020_0000u64
+		let pa = 0x0000_0000_3000_0000u64 + step as U64 * mm.PAGE_SIZE
+		match (*pt2).MapPageWithPool(var *poolBox, va, pa, mm.PageFlags.UserRw()) {
+			.Ok(_) => mapped += 1
+			.Err(e) => {
+				t.Equal(e.kind, arch.OsErrorKind.OutOfMemory)
+				hitOom = true
+				break
+			}
+		}
+		step += 1
+	}
+	t.Assert(hitOom)
+	t.Assert((*poolBox).UsedNodes() > 0)
+	t.Assert(mapped >= 6)
+	let checkTr = FaultExpectOk((*pt2).TranslateWithPool(*poolBox, 0x0000_0000_0020_0000u64 + 4u64 * 0x0020_0000u64))
+	t.Equal(checkTr.physAddr, 0x0000_0000_3000_0000u64 + 4u64 * mm.PAGE_SIZE)
+}
+
+@Test
+fun TestFaultDynamicFrameAllocatorBeyond16MiBAndDynamicSlabOom(t: ^testing.Test) {
+	// 1. Manage 64 MiB (16384 frames = 4x legacy 16 MiB cap) + dynamically grow another 64 MiB -> 128 MiB.
+	var fa = FaultExpectOk(mm.FrameAllocator.New(0x1000_0000u64, 16384))
+	t.Equal(fa.TotalFrames(), 16384)
+	t.Assert(fa.TotalFrames() > mm.MAX_PHYS_FRAMES)
+	FaultExpectOk(fa.AddManagedRegion(0x1400_0000u64, 16384))
+	t.Equal(fa.TotalFrames(), 32768)
+	t.Equal(fa.FreeFrames(), 32768)
+
+	// Reserve a hole in the middle, verifying extent splitting and coalescing.
+	FaultExpectOk(fa.ReserveRange(0x1001_0000u64, 4u64 * mm.PAGE_SIZE))
+	t.Equal(fa.ExtentCount(), 2)
+	t.Equal(fa.FreeFrames(), 32764)
+	t.Assert(fa.IsAllocated(0x1001_0000u64))
+
+	// DynamicSlab grows across 64B, 256B, 1024B, 4096B classes backed by FrameAllocator.
+	var dslab = FaultExpectOk(mm.DynamicSlab.New(8))
+	let a64 = FaultExpectOk(dslab.Alloc(var fa, 48))
+	let a256 = FaultExpectOk(dslab.Alloc(var fa, 200))
+	let a1024 = FaultExpectOk(dslab.Alloc(var fa, 900))
+	let a4096 = FaultExpectOk(dslab.Alloc(var fa, 4096))
+	t.Equal(a64.handle.capacity, mm.SLAB_SMALL_SIZE)
+	t.Equal(a256.handle.capacity, mm.SLAB_MEDIUM_SIZE)
+	t.Equal(a1024.handle.capacity, mm.SLAB_LARGE_SIZE)
+	t.Equal(a4096.handle.capacity, mm.SLAB_PAGE_SIZE)
+	t.Equal(dslab.ActivePages(), 4)
+	t.Equal(dslab.LiveObjects(), 4)
+
+	// Double-free rejected cleanly; reclaim returns all 4 frames to FrameAllocator.
+	FaultExpectOk(dslab.Free(a4096))
+	match dslab.Free(a4096) {
+		.Ok(_) => panic "expected DynamicSlab double-free error"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.InvalidState)
+	}
+	FaultExpectOk(dslab.Free(a64))
+	FaultExpectOk(dslab.Free(a256))
+	FaultExpectOk(dslab.Free(a1024))
+	t.Equal(FaultExpectOk(dslab.ReclaimEmptyPages(var fa)), 4)
+	t.Equal(dslab.ActivePages(), 0)
+
+	// 2. Fail-closed OOM when FrameAllocator has only 2 frames left.
+	var tinyFa = FaultExpectOk(mm.FrameAllocator.New(0x2000_0000u64, 2))
+	var tinySlab = FaultExpectOk(mm.DynamicSlab.New(4))
+	_ = FaultExpectOk(tinySlab.Alloc(var tinyFa, 4096))
+	_ = FaultExpectOk(tinySlab.Alloc(var tinyFa, 4096))
+	match tinySlab.Alloc(var tinyFa, 4096) {
+		.Ok(_) => panic "expected fail-closed OutOfMemory"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.OutOfMemory)
+	}
+}
+
+@Test
+fun TestFaultCapabilityRevocationAttenuationAndProcessExitCleanup(t: ^testing.Test) {
+	var tbl = cap.HandleTable.New()
+	let rootRights = cap.CAP_RIGHT_READ | cap.CAP_RIGHT_WRITE | cap.CAP_RIGHT_GRANT | cap.CAP_RIGHT_REVOKE
+	let hRoot = FaultExpectOk(tbl.Insert(.File, 0xCAFE_0000u64, rootRights, 1i32))
+	let ent = FaultExpectOk(tbl.CheckRights(hRoot, .File, cap.CAP_RIGHT_READ | cap.CAP_RIGHT_WRITE))
+	t.Equal(ent.objPtr, 0xCAFE_0000u64)
+
+	// Grant attenuated RO capability to pid 2; attempt to escalate EXEC right must fail with CapDenied.
+	match tbl.Grant(hRoot, 2i32, cap.CAP_RIGHT_READ | cap.CAP_RIGHT_EXEC) {
+		.Ok(_) => panic "expected rights escalation denial"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.CapDenied)
+	}
+	let hChild = FaultExpectOk(tbl.Grant(hRoot, 2i32, cap.CAP_RIGHT_READ))
+	t.Equal(tbl.LiveCount(), 2)
+
+	// Child lacks WRITE, GRANT, and REVOKE rights.
+	match tbl.CheckRights(hChild, .File, cap.CAP_RIGHT_WRITE) {
+		.Ok(_) => panic "expected CapDenied on write"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.CapDenied)
+	}
+	match tbl.Grant(hChild, 3i32, cap.CAP_RIGHT_READ) {
+		.Ok(_) => panic "expected CapDenied on grant without CAP_RIGHT_GRANT"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.CapDenied)
+	}
+	match tbl.Revoke(hChild) {
+		.Ok(_) => panic "expected CapDenied on revoke without CAP_RIGHT_REVOKE"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.CapDenied)
+	}
+
+	// Revoking root handle cascades to derived child handle; both fail closed with CapRevoked.
+	FaultExpectOk(tbl.Revoke(hRoot))
+	t.Equal(tbl.LiveCount(), 0)
+	match tbl.Lookup(hRoot) {
+		.Ok(_) => panic "expected CapRevoked for root"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.CapRevoked)
+	}
+	match tbl.CheckRights(hChild, .File, cap.CAP_RIGHT_READ) {
+		.Ok(_) => panic "expected CapRevoked for cascaded child"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.CapRevoked)
+	}
+
+	// Process exit cleans up all handles owned by exiting task inside LinKernel.
+	let blkBox = box drivers.KernelBlockDevice.NewRam()
+	let cfg = kernel.KernelConfig.Default(.X86_64, 0x0010_0000u64, 512u64 * 1024u64)
+	let nicBox = box drivers.KernelNetDevice.NewLoopback(cfg.netConfig.mac, net_bare.DEFAULT_MTU, true)
+	let kBox = box FaultExpectOk(kernel.LinKernel.Boot(cfg, var *blkBox, *nicBox))
+	let worker = FaultExpectOk((*kBox).SpawnTask(2u8, 5u32))
+	_ = FaultExpectOk((*kBox).handles.Insert(.Shm, 0x1000u64, cap.CAP_RIGHT_READ, worker))
+	_ = FaultExpectOk((*kBox).handles.Insert(.Socket, 0x2000u64, cap.CAP_RIGHT_READ | cap.CAP_RIGHT_WRITE, worker))
+	t.Equal((*kBox).handles.CountForOwner(worker), 2)
+	FaultExpectOk((*kBox).TerminateTask(worker))
+	t.Equal((*kBox).handles.CountForOwner(worker), 0)
+	FaultExpectOk((*kBox).Halt())
+}

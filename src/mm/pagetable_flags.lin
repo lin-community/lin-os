@@ -1,0 +1,240 @@
+//! Page-table entry bit constants, paging mode, access kinds, and declarative `PageFlags`
+//! bridging `lin_os.mm` and hardware-neutral `arch.MmuFlags` (`@file:NoGC`, `0` unsafe, Layer 1).
+@file:NoGC
+
+import lin_os.arch
+
+/// Hardware page-table entry flag bits.
+pub const PTE_PRESENT: U64 = 1u64 << 0u64
+pub const PTE_READ: U64 = 1u64 << 1u64
+pub const PTE_WRITE: U64 = 1u64 << 2u64
+pub const PTE_EXEC: U64 = 1u64 << 3u64
+pub const PTE_USER: U64 = 1u64 << 4u64
+pub const PTE_GLOBAL: U64 = 1u64 << 5u64
+pub const PTE_ACCESSED: U64 = 1u64 << 6u64
+pub const PTE_DIRTY: U64 = 1u64 << 7u64
+pub const PTE_GUARD: U64 = 1u64 << 8u64
+const PTE_TABLE: U64 = 1u64 << 9u64
+
+/// Mask isolating the 4 KiB-aligned 52-bit physical frame address inside a 64-bit PTE.
+pub const PTE_ADDR_MASK: U64 = 0x000F_FFFF_FFFF_F000u64
+
+/// Number of 64-bit entries per hardware 4 KiB page-table page (`512 = 2^9`).
+pub const PT_ENTRIES_PER_TABLE: I64 = 512
+
+/// Legacy node pool constant retained for 0.1.x semver compatibility (`PageTable` now provides `PT_INLINE_NODES = 64` + expandable `PtNodePool`).
+pub const MAX_PT_NODES: I64 = 12
+
+/// Built-in compact radix node pool capacity per `PageTable` (64 nodes, ~5.6 KiB total).
+pub const PT_INLINE_NODES: I64 = 64
+
+/// External expandable node pool capacity (`PtNodePool`: 256 additional nodes -> 320 total).
+pub const PT_EXT_POOL_NODES: I64 = 256
+
+/// Direct sparse slots stored per compact radix node before transparent overflow chaining.
+const PT_COMPACT_SLOTS: I64 = 8
+
+/// Virtual address translation paging scheme.
+pub enum PageTableMode {
+	/// 4-level 48-bit canonical paging (x86_64 PML4 / AArch64 4KB L0-L3 / LoongArch64 4-level).
+	FourLevel
+	/// 3-level 39-bit canonical paging (RISC-V Sv39).
+	Sv39
+}
+
+def PageTableMode: Eq, ToString {
+	pub fun Eq(self, other: PageTableMode) -> Bool {
+		match self {
+			.FourLevel => match other {
+				.FourLevel => true
+				.Sv39 => false
+			}
+			.Sv39 => match other {
+				.FourLevel => false
+				.Sv39 => true
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.FourLevel => "4-level-48bit"
+			.Sv39 => "sv39-39bit"
+		}
+	}
+}
+
+/// Memory access type checked during permission verification.
+pub enum AccessKind {
+	Read
+	Write
+	Exec
+}
+
+/// Declarative virtual page permission flags.
+pub struct PageFlags {
+	pub read: Bool
+	pub write: Bool
+	pub exec: Bool
+	pub user: Bool
+	pub global: Bool
+	pub guard: Bool
+}
+
+def PageFlags {
+	pub fun KernelRo() -> PageFlags {
+		PageFlags{
+			read: true
+			write: false
+			exec: false
+			user: false
+			global: true
+			guard: false
+		}
+	}
+
+	pub fun KernelRw() -> PageFlags {
+		PageFlags{
+			read: true
+			write: true
+			exec: false
+			user: false
+			global: true
+			guard: false
+		}
+	}
+
+	pub fun KernelRx() -> PageFlags {
+		PageFlags{
+			read: true
+			write: false
+			exec: true
+			user: false
+			global: true
+			guard: false
+		}
+	}
+
+	pub fun UserRo() -> PageFlags {
+		PageFlags{
+			read: true
+			write: false
+			exec: false
+			user: true
+			global: false
+			guard: false
+		}
+	}
+
+	pub fun UserRw() -> PageFlags {
+		PageFlags{
+			read: true
+			write: true
+			exec: false
+			user: true
+			global: false
+			guard: false
+		}
+	}
+
+	pub fun UserRx() -> PageFlags {
+		PageFlags{
+			read: true
+			write: false
+			exec: true
+			user: true
+			global: false
+			guard: false
+		}
+	}
+
+	pub fun Guard() -> PageFlags {
+		PageFlags{
+			read: false
+			write: false
+			exec: false
+			user: false
+			global: false
+			guard: true
+		}
+	}
+
+	/// Converts hardware-neutral `arch.MmuFlags` into `PageFlags`.
+	pub fun FromMmuFlags(f: arch.MmuFlags) -> PageFlags {
+		PageFlags{
+			read: f.HasRead()
+			write: f.HasWrite()
+			exec: f.HasExec()
+			user: f.HasUser()
+			global: f.HasGlobal()
+			guard: f.IsGuard()
+		}
+	}
+
+	/// Converts `PageFlags` into hardware-neutral `arch.MmuFlags`.
+	pub fun ToMmuFlags(self) -> arch.MmuFlags {
+		if self.guard {
+			return arch.MmuFlags.Guard()
+		}
+		var bits: U32 = 0u32
+		if self.read {
+			bits = bits | arch.MMU_READ
+		}
+		if self.write {
+			bits = bits | arch.MMU_WRITE
+		}
+		if self.exec {
+			bits = bits | arch.MMU_EXEC
+		}
+		if self.user {
+			bits = bits | arch.MMU_USER
+		}
+		if self.global {
+			bits = bits | arch.MMU_GLOBAL
+		}
+		arch.MmuFlags.FromBits(bits)
+	}
+
+	/// Encodes `PageFlags` into hardware PTE flag bits.
+	pub fun ToBits(self) -> U64 {
+		if self.guard {
+			return PTE_GUARD
+		}
+		var bits = PTE_PRESENT
+		if self.read {
+			bits = bits | PTE_READ
+		}
+		if self.write {
+			bits = bits | PTE_WRITE
+		}
+		if self.exec {
+			bits = bits | PTE_EXEC
+		}
+		if self.user {
+			bits = bits | PTE_USER
+		}
+		if self.global {
+			bits = bits | PTE_GLOBAL
+		}
+		bits
+	}
+
+	/// Decodes `PageFlags` from a raw 64-bit PTE.
+	pub fun FromBits(bits: U64) -> PageFlags {
+		PageFlags{
+			read: (bits & PTE_READ) != 0u64
+			write: (bits & PTE_WRITE) != 0u64
+			exec: (bits & PTE_EXEC) != 0u64
+			user: (bits & PTE_USER) != 0u64
+			global: (bits & PTE_GLOBAL) != 0u64
+			guard: (bits & PTE_GUARD) != 0u64
+		}
+	}
+}
+
+/// Successful virtual-to-physical translation result.
+pub struct TranslationResult {
+	pub physAddr: U64
+	pub flags: PageFlags
+	pub pteRaw: U64
+}

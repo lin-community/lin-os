@@ -1,118 +1,190 @@
 //! `lin-os` root facade re-exporting the pure-Lin zero-GC microkernel / unikernel skeleton.
 //!
-//! Strict layered acyclic DAG (`0` import cycles):
-//! - Layer 0 (leaf):    `lin_os.arch`    (`src/arch/{error,boot,trap}.lin`)
-//! - Layer 1 (memory):  `lin_os.mm`      (`src/mm/{frame,pagetable,slab}.lin`)
-//! - Layer 2 (drivers): `lin_os.drivers` (`src/drivers/{uart,blk,nic}.lin`)
-//! - Layer 3 (vfs):     `lin_os.vfs`     (`src/vfs/{path,fd,vfs}.lin`)
-//! - Layer 4 (kernel):  `lin_os.kernel`  (`src/kernel/{syscall,shell,kernel}.lin`)
-//! - Layer 5 (facade):  `lin_os`         (`src/lin_os.lin`)
-//!
-//! WORKAROUND(lin): `SEM031` is fixed in `0.22.0-rc.2` (native `pub import lin_os.*` builds & passes
-//! 7/7 tests + `--race`), but `lin semver-check` currently reports 81 false `SV022` breaking
-//! errors when migrating `pub alias` -> `pub import`; keep `pub alias` until `semver-check` aligns.
+//! Strict layered acyclic 6-layer DAG (`0` import cycles, `0` unsafe):
+//! - Layer 0 (leaf):     `lin_os.arch`    (`src/arch/{error,boot,trap,mmu,smp}.lin`)
+//! - Layer 1 (memory):   `lin_os.mm`      (`src/mm/{frame,pagetable,slab,uaccess}.lin`)
+//! - Layer 2 (cap/hal):  `lin_os.cap`     (`src/cap/handle.lin`), `lin_os.hal` (`src/hal/{traits,shm_ring}.lin`)
+//! - Layer 3 (drivers):  `lin_os.drivers` (`src/drivers/{uart,blk,nic}.lin`)
+//! - Layer 4 (vfs):      `lin_os.vfs`     (`src/vfs/{path,fd,tmpfs,vfs}.lin`)
+//! - Layer 5 (kernel):   `lin_os.kernel`  (`src/kernel/{syscall,pal,shell,kernel_shell,kernel_sys,kernel}.lin`)
+//! - Facade:             `lin_os`         (`src/lin_os.lin`)
 @file:NoGC
 
-import lin_os.arch as os_arch
-import lin_os.drivers as os_drivers
-import lin_os.kernel as os_kernel
-import lin_os.mm as os_mm
-import lin_os.vfs as os_vfs
-
 // --- Layer 0: arch ---
-pub alias BOOT_INFO_MAGIC = os_arch.BOOT_INFO_MAGIC
-pub alias MAX_BOOT_MEM_REGIONS = os_arch.MAX_BOOT_MEM_REGIONS
-pub alias MAX_TRAP_VECTORS = os_arch.MAX_TRAP_VECTORS
-pub alias VEC_PAGE_FAULT = os_arch.VEC_PAGE_FAULT
-pub alias VEC_TIMER_IRQ = os_arch.VEC_TIMER_IRQ
-pub alias VEC_SYSCALL = os_arch.VEC_SYSCALL
-
-pub alias OsErrorKind = os_arch.OsErrorKind
-pub alias OsError = os_arch.OsError
-pub alias ArchKind = os_arch.ArchKind
-pub alias BootProtocol = os_arch.BootProtocol
-pub alias MemoryRegionKind = os_arch.MemoryRegionKind
-pub alias MemoryMapEntry = os_arch.MemoryMapEntry
-pub alias FramebufferInfo = os_arch.FramebufferInfo
-pub alias SerialDesc = os_arch.SerialDesc
-pub alias BootInfo = os_arch.BootInfo
-pub alias TrapKind = os_arch.TrapKind
-pub alias TrapFrame = os_arch.TrapFrame
-pub alias TrapTable = os_arch.TrapTable
-
-pub alias NewOsError = os_arch.NewOsError
+pub import lin_os.arch {
+	BOOT_INFO_MAGIC
+	MAX_BOOT_MEM_REGIONS
+	MAX_EXT_BOOT_MEM_REGIONS
+	MAX_EXT_CMDLINE_LEN
+	MAX_TRAP_VECTORS
+	VEC_PAGE_FAULT
+	VEC_TIMER_IRQ
+	VEC_SYSCALL
+	MMU_READ
+	MMU_WRITE
+	MMU_EXEC
+	MMU_USER
+	MMU_DEVICE
+	MMU_NOCACHE
+	MMU_GLOBAL
+	MMU_GUARD
+	MAX_CPUS
+	OsErrorKind
+	OsError
+	ArchKind
+	BootProtocol
+	MemoryRegionKind
+	MemoryMapEntry
+	GopPixelFormat
+	FramebufferInfo
+	OtaBootSlot
+	SerialDesc
+	BootInfo
+	TrapKind
+	TrapFrame
+	TrapTable
+	MmuFlags
+	IommuDomain
+	CpuLocal
+	IrqSpinLock
+	SmpTopology
+	NewOsError
+}
 
 // --- Layer 1: mm ---
-pub alias PAGE_SIZE = os_mm.PAGE_SIZE
-pub alias MAX_PHYS_FRAMES = os_mm.MAX_PHYS_FRAMES
-pub alias PTE_PRESENT = os_mm.PTE_PRESENT
-pub alias PTE_READ = os_mm.PTE_READ
-pub alias PTE_WRITE = os_mm.PTE_WRITE
-pub alias PTE_EXEC = os_mm.PTE_EXEC
-pub alias PTE_USER = os_mm.PTE_USER
-pub alias PTE_GUARD = os_mm.PTE_GUARD
+pub import lin_os.mm {
+	PAGE_SIZE
+	MAX_PHYS_FRAMES
+	MAX_FREE_EXTENTS
+	PTE_PRESENT
+	PTE_READ
+	PTE_WRITE
+	PTE_EXEC
+	PTE_USER
+	PTE_GUARD
+	PT_INLINE_NODES
+	PT_EXT_POOL_NODES
+	SLAB_LARGE_SIZE
+	SLAB_PAGE_SIZE
+	USER_ADDR_MIN
+	USER_ADDR_MAX_48
+	USER_ADDR_MAX_SV39
+	FrameAllocator
+	PageTableMode
+	AccessKind
+	PageFlags
+	TranslationResult
+	PtNodePool
+	PageTable
+	BumpAllocator
+	SlabHandle
+	KernelSlab
+	DynamicSlabAlloc
+	DynamicSlab
+	UserAddrLimit
+	ValidateUserRange
+	CopyFromUser
+	CopyToUser
+}
 
-pub alias FrameAllocator = os_mm.FrameAllocator
-pub alias PageTableMode = os_mm.PageTableMode
-pub alias AccessKind = os_mm.AccessKind
-pub alias PageFlags = os_mm.PageFlags
-pub alias TranslationResult = os_mm.TranslationResult
-pub alias PageTable = os_mm.PageTable
-pub alias BumpAllocator = os_mm.BumpAllocator
-pub alias SlabHandle = os_mm.SlabHandle
-pub alias KernelSlab = os_mm.KernelSlab
+// --- Layer 2: cap & hal ---
+pub import lin_os.cap {
+	MAX_CAP_HANDLES
+	CAP_RIGHT_READ
+	CAP_RIGHT_WRITE
+	CAP_RIGHT_EXEC
+	CAP_RIGHT_GRANT
+	CAP_RIGHT_REVOKE
+	CAP_RIGHT_ALL
+	HandleKind
+	HandleEntry
+	HandleTable
+}
 
-// --- Layer 2: drivers ---
-pub alias UART_RING_CAP = os_drivers.UART_RING_CAP
-pub alias KERNEL_DISK_BLOCKS = os_drivers.KERNEL_DISK_BLOCKS
-pub alias KERNEL_DISK_BYTES = os_drivers.KERNEL_DISK_BYTES
-pub alias NIC_RING_CAP = os_drivers.NIC_RING_CAP
-pub alias VIRTIO_NET_HDR_LEN = os_drivers.VIRTIO_NET_HDR_LEN
+pub import lin_os.hal {
+	SHM_RING_MAGIC
+	SHM_RING_CAP
+	SHM_RING_MIN_CAP
+	BlockDevice
+	NetDevice
+	VfsOps
+	DisplayMode
+	DisplaySurface
+	MemoryDisplaySurface
+	ShmRing
+}
 
-pub alias UartConsole = os_drivers.UartConsole
-pub alias RamBlockDevice = os_drivers.RamBlockDevice
-pub alias VirtioBlkDriver = os_drivers.VirtioBlkDriver
-pub alias BlockDriverKind = os_drivers.BlockDriverKind
-pub alias KernelBlockDevice = os_drivers.KernelBlockDevice
-pub alias LoopbackNicDriver = os_drivers.LoopbackNicDriver
-pub alias VirtioNetDriver = os_drivers.VirtioNetDriver
-pub alias NetDriverKind = os_drivers.NetDriverKind
-pub alias KernelNetDevice = os_drivers.KernelNetDevice
+// --- Layer 3: drivers ---
+pub import lin_os.drivers {
+	UART_RING_CAP
+	KERNEL_DISK_BLOCKS
+	KERNEL_DISK_BYTES
+	NIC_RING_CAP
+	VIRTIO_NET_HDR_LEN
+	UartConsole
+	RamBlockDevice
+	VirtioBlkDriver
+	BlockDriverKind
+	KernelBlockDevice
+	LoopbackNicDriver
+	VirtioNetDriver
+	NetDriverKind
+	KernelNetDevice
+}
 
-// --- Layer 3: vfs ---
-pub alias MAX_PATH_LEN = os_vfs.MAX_PATH_LEN
-pub alias MAX_OPEN_FDS = os_vfs.MAX_OPEN_FDS
-pub alias FD_STDIN = os_vfs.FD_STDIN
-pub alias FD_STDOUT = os_vfs.FD_STDOUT
-pub alias FD_STDERR = os_vfs.FD_STDERR
-pub alias O_RDONLY = os_vfs.O_RDONLY
-pub alias O_WRONLY = os_vfs.O_WRONLY
-pub alias O_RDWR = os_vfs.O_RDWR
-pub alias O_CREAT = os_vfs.O_CREAT
-pub alias O_TRUNC = os_vfs.O_TRUNC
-pub alias O_APPEND = os_vfs.O_APPEND
+// --- Layer 4: vfs ---
+pub import lin_os.vfs {
+	MAX_PATH_LEN
+	MAX_OPEN_FDS
+	FD_STDIN
+	FD_STDOUT
+	FD_STDERR
+	O_RDONLY
+	O_WRONLY
+	O_RDWR
+	O_CREAT
+	O_TRUNC
+	O_APPEND
+	TMPFS_MAX_PATH_LEN
+	TMPFS_MAX_NODES
+	TMPFS_DATA_ARENA_CAP
+	NormalizedPath
+	FdCaps
+	VfsTargetKind
+	VfsSnapshot
+	VfsStat
+	VfsRouter
+	TmpFs
+	NormalizePath
+	NormalizeLongPath
+}
 
-pub alias NormalizedPath = os_vfs.NormalizedPath
-pub alias FdCaps = os_vfs.FdCaps
-pub alias VfsTargetKind = os_vfs.VfsTargetKind
-pub alias VfsSnapshot = os_vfs.VfsSnapshot
-pub alias VfsStat = os_vfs.VfsStat
-pub alias VfsRouter = os_vfs.VfsRouter
-
-pub alias NormalizePath = os_vfs.NormalizePath
-
-// --- Layer 4: kernel ---
-pub alias KernelState = os_kernel.KernelState
-pub alias KernelConfig = os_kernel.KernelConfig
-pub alias LinKernel = os_kernel.LinKernel
-pub alias SyscallNum = os_kernel.SyscallNum
-pub alias SyscallResult = os_kernel.SyscallResult
-pub alias NetRecvResult = os_kernel.NetRecvResult
-pub alias SyscallStats = os_kernel.SyscallStats
-pub alias ShellCmdKind = os_kernel.ShellCmdKind
-pub alias ParsedShellCmd = os_kernel.ParsedShellCmd
-pub alias KernelIrqController = os_kernel.KernelIrqController
-pub alias KernelSystemClock = os_kernel.KernelSystemClock
-pub alias KernelContextHook = os_kernel.KernelContextHook
-
-pub alias ParseShellLine = os_kernel.ParseShellLine
+// --- Layer 5: kernel ---
+pub import lin_os.kernel {
+	SYSCALL_ABI_VERSION
+	PAL_ABI_VERSION
+	PAL_SYMBOL_COUNT
+	LIN_PAL_OK
+	LIN_PAL_ERR_UNSUPPORTED
+	KernelState
+	KernelConfig
+	LinKernel
+	SyscallNum
+	SyscallResult
+	NetRecvResult
+	SyscallStats
+	SyscallDomain
+	DomainSyscallReq
+	DomainSyscallResp
+	PalSymbolDesc
+	ShellCmdKind
+	ParsedShellCmd
+	KernelIrqController
+	KernelSystemClock
+	KernelContextHook
+	ParseShellLine
+	ClassifySyscallDomain
+	PalSymbolInfo
+	PalTierCount
+	MapOsErrorToPalStatus
+}

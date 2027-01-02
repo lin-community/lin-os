@@ -1,0 +1,369 @@
+//! 6-layer contract tests for `lin-os` 0.2.0:
+//! LoongArch64 + expanded `BootInfo`/OTA/SMP, HAL `ShmRing` & `DisplaySurface`,
+//! `fs-bare@0.2.0` VFS ops + long-path `TmpFs`, domain syscalls (`0x00xx..0x60xx`),
+//! PAL-47 47-symbol contract, and L0 rescue shell commands (`mm`/`ps`/`irq`/`bus`/`dmesg`).
+@file:When(BuildTarget.IS_TEST)
+
+import lin_os.arch
+import lin_os.cap
+import lin_os.drivers
+import lin_os.hal
+import lin_os.kernel
+import lin_os.mm
+import lin_os.vfs
+import net_bare
+import std.testing
+
+fun LayerExpectOk[T, E](res: T ! E) -> T where E: ToString {
+	match res {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+}
+
+fun LayerContains(haystack: Slice[U8], needle: Slice[U8]) -> Bool {
+	if needle.Len() == 0 {
+		return true
+	}
+	if haystack.Len() < needle.Len() {
+		return false
+	}
+	let limit = haystack.Len() - needle.Len()
+	var i: I64 = 0
+	for i <= limit {
+		var ok = true
+		var j: I64 = 0
+		for j < needle.Len() {
+			if haystack[i + j] != needle[j] {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+@Test
+fun TestLayer0ArchLoongArch64BootInfoOtaMmuAndSmp(t: ^testing.Test) {
+	// 1. LoongArch64 boot descriptor + >16 memory map regions + >128B cmdline + OTA rollback.
+	var boot = arch.BootInfo.Default(.LoongArch64, 0x9000_0000u64, 64u64 * 1024u64 * 1024u64)
+	t.Equal(boot.arch, arch.ArchKind.LoongArch64)
+	t.Equal(boot.arch.PageTableLevels(), 4)
+	t.Equal(boot.serial.baseAddr, 0x1FE0_01E0u64)
+
+	var r: I64 = 0
+	for r < 20 {
+		let addr = 0xA000_0000u64 + r as U64 * 0x0010_0000u64
+		LayerExpectOk(boot.AddRegion(arch.MemoryMapEntry.New(addr, 0x0001_0000u64, .Reserved)))
+		r += 1
+	}
+	t.Equal(boot.RegionCount(), 22)
+	LayerExpectOk(boot.Validate())
+
+	let longCmd = b"console=ttyS0,115200 root=/dev/vda1 init=/sbin/init linos.slot=a linos.log=debug linos.iommu=strict linos.wx=enforce linos.smp=4 linos.extra=0123456789abcdef0123456789abcdef"
+	t.Assert(longCmd.Len() > arch.MAX_CMDLINE_LEN)
+	LayerExpectOk(boot.SetExtendedCmdline(longCmd))
+	t.Equal(boot.FullCmdlineLen(), longCmd.Len())
+	let cmdOut: Array[U8, 256] = Array.Zero()
+	let cmdCopied = boot.CopyCmdline(cmdOut.AsSlice())
+	t.Assert(arch.BytesEq(cmdOut.AsSlice()[0..cmdCopied], longCmd))
+
+	// OTA A/B try-boot and automatic rollback after exceeding maxAttempts.
+	LayerExpectOk(boot.ota.BeginTryBoot(1u8))
+	t.Equal(boot.ota.activeSlot, 1u8)
+	t.Assert(boot.ota.tryBoot)
+	t.Assert(!boot.ota.RecordBootFailure())
+	t.Assert(!boot.ota.RecordBootFailure())
+	t.Assert(boot.ota.RecordBootFailure())
+	t.Equal(boot.ota.activeSlot, 0u8)
+	t.Assert(boot.ota.committed)
+
+	// 2. Hardware-neutral MmuFlags encoding across all 4 architectures + IOMMU domain.
+	let userRw = arch.MmuFlags.UserRw()
+	let pteX86 = LayerExpectOk(userRw.EncodeArchPte(.X86_64, 0x0020_0000u64))
+	let pteArm = LayerExpectOk(userRw.EncodeArchPte(.Aarch64, 0x0020_0000u64))
+	let pteRv = LayerExpectOk(userRw.EncodeArchPte(.Riscv64, 0x0020_0000u64))
+	let pteLa = LayerExpectOk(userRw.EncodeArchPte(.LoongArch64, 0x0020_0000u64))
+	t.Assert((pteX86 & (1u64 << 63u64)) != 0u64) // x86 NX set
+	t.Assert((pteArm & (1u64 << 54u64)) != 0u64) // AArch64 UXN set
+	t.Assert((pteRv & 0x17u64) == 0x17u64) // RISC-V V|R|W|U set
+	t.Assert((pteLa & (1u64 << 62u64)) != 0u64) // LoongArch NX set
+	let iommu = LayerExpectOk(arch.IommuDomain.New(1u32, 0x0040_0000u64))
+	t.Assert(iommu.active)
+
+	// 3. SMP CpuLocal, IrqSpinLock deadlock/owner discipline, and TLB shootdowns.
+	var traps = arch.TrapTable.New(.LoongArch64)
+	traps.EnableInterrupts()
+	var lk = arch.IrqSpinLock.New()
+	LayerExpectOk(lk.Lock(0u32, var traps))
+	t.Assert(!traps.interruptsEnabled)
+	match lk.Lock(0u32, var traps) {
+		.Ok(_) => panic "expected recursive deadlock error"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.InvalidState)
+	}
+	match lk.Unlock(1u32, var traps) {
+		.Ok(_) => panic "expected non-owner unlock denial"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.PermissionDenied)
+	}
+	LayerExpectOk(lk.Unlock(0u32, var traps))
+	t.Assert(traps.interruptsEnabled)
+
+	var smp = LayerExpectOk(arch.SmpTopology.New(4))
+	LayerExpectOk(smp.BringUpCpu(1u32))
+	LayerExpectOk(smp.BringUpCpu(2u32))
+	t.Equal(smp.OnlineCount(), 3)
+	t.Equal(smp.BroadcastTlbShootdown(0u32), 2)
+	t.Equal(smp.cpus[1].tlbShootdowns, 1u64)
+	t.Equal(smp.cpus[2].tlbShootdowns, 1u64)
+}
+
+@Test
+fun TestLayer2HalShmRingAndDisplaySurface(t: ^testing.Test) {
+	// ShmRing framed message transport, wraparound, BufferTooSmall preservation, and OOM.
+	var ring = LayerExpectOk(hal.ShmRing.WithCapacity(32))
+	LayerExpectOk(ring.PushMessage(b"hello-shm"))
+	LayerExpectOk(ring.PushMessage(b"msg-2"))
+	let tiny: Array[U8, 4] = Array.Zero()
+	match ring.PopMessage(tiny.AsSlice()) {
+		.Ok(_) => panic "expected BufferTooSmall"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.BufferTooSmall)
+	}
+	let msgBuf: Array[U8, 32] = Array.Zero()
+	let n1 = LayerExpectOk(ring.PopMessage(msgBuf.AsSlice()))
+	t.Assert(arch.BytesEq(msgBuf.AsSlice()[0..n1], b"hello-shm"))
+	let n2 = LayerExpectOk(ring.PopMessage(msgBuf.AsSlice()))
+	t.Assert(arch.BytesEq(msgBuf.AsSlice()[0..n2], b"msg-2"))
+	t.Assert(ring.IsEmpty())
+
+	// Push across ring wraparound + trigger OOM when full.
+	LayerExpectOk(ring.PushMessage(b"0123456789abcdef"))
+	match ring.PushMessage(b"overflow-ring-now") {
+		.Ok(_) => panic "expected ShmRing OutOfMemory"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.OutOfMemory)
+	}
+
+	// DisplaySurface contract.
+	var disp = hal.MemoryDisplaySurface.New()
+	LayerExpectOk(disp.FillRect(2u32, 2u32, 4u32, 4u32, 0xFF00_AA55u32))
+	t.Equal(LayerExpectOk(disp.ReadPixel(3u32, 3u32)), 0xFF00_AA55u32)
+	t.Equal(LayerExpectOk(disp.Present()), 1u64)
+	match disp.WritePixel(99u32, 0u32, 0u32) {
+		.Ok(_) => panic "expected OutOfRange pixel write"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.OutOfRange)
+	}
+}
+
+@Test
+fun TestLayer4VfsFsBare020AndLongPathTmpFs(t: ^testing.Test) {
+	// 1. Long-path TmpFs (> 180B nested path), Rename, ReadDirPacked, and quota OOM.
+	let tfsBox = box LayerExpectOk(vfs.TmpFs.New(128))
+	let deepDir = b"/var/run/lin-os/services/very_long_component_alpha_0123456789/nested_component_beta_0123456789/sub_gamma_0123456789/sub_delta"
+	let deepFile = b"/var/run/lin-os/services/very_long_component_alpha_0123456789/nested_component_beta_0123456789/sub_gamma_0123456789/sub_delta/long_config_payload_document_v2.toml"
+	let movedFile = b"/var/run/lin-os/services/very_long_component_alpha_0123456789/nested_component_beta_0123456789/sub_gamma_0123456789/sub_delta/renamed_config_v2.toml"
+	t.Assert(deepFile.Len() > vfs.MAX_PATH_LEN)
+
+	LayerExpectOk((*tfsBox).MkdirAll(deepDir))
+	t.Equal(LayerExpectOk((*tfsBox).WriteFile(deepFile, b"mode=clean-room")), 15)
+	LayerExpectOk((*tfsBox).Rename(deepFile, movedFile))
+
+	let rd: Array[U8, 32] = Array.Zero()
+	let rn = LayerExpectOk((*tfsBox).ReadFile(movedFile, 0, rd.AsSlice()))
+	t.Assert(arch.BytesEq(rd.AsSlice()[0..rn], b"mode=clean-room"))
+
+	let probeNeed = LayerExpectOk((*tfsBox).ReadDirPacked(deepDir, b'\n', rd.AsSlice()[0..0]))
+	t.Assert(probeNeed > 0)
+	let dirBuf: Array[U8, 64] = Array.Zero()
+	let packedLen = LayerExpectOk((*tfsBox).ReadDirPacked(deepDir, b'\n', dirBuf.AsSlice()))
+	t.Equal(packedLen, probeNeed)
+	t.Assert(LayerContains(dirBuf.AsSlice()[0..packedLen], b"renamed_config_v2.toml"))
+
+	// Quota exceeded fails closed with OutOfMemory.
+	let big: Array[U8, 200] = Array.Zero()
+	match (*tfsBox).WriteFile(b"/too_big", big.AsSlice()) {
+		.Ok(_) => panic "expected tmpfs quota OutOfMemory"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.OutOfMemory)
+	}
+
+	// 2. fs-bare@0.2.0 wired into LinKernel: SysMkdirAll, SysRename, SysSync, SysReadDirPacked.
+	let blkBox = box drivers.KernelBlockDevice.NewRam()
+	let cfg = kernel.KernelConfig.Default(.LoongArch64, 0x9000_0000u64, 1024u64 * 1024u64)
+	let nicBox = box drivers.KernelNetDevice.NewLoopback(cfg.netConfig.mac, net_bare.DEFAULT_MTU, true)
+	let kBox = box LayerExpectOk(kernel.LinKernel.Boot(cfg, var *blkBox, *nicBox))
+
+	LayerExpectOk((*kBox).SysMkdirAll(b"/opt/app/cfg"))
+	let fd = LayerExpectOk((*kBox).SysOpen(b"/opt/app/cfg/v1.txt", vfs.O_RDWR | vfs.O_CREAT | vfs.O_TRUNC))
+	t.Equal(LayerExpectOk((*kBox).SysWrite(fd, b"fs-bare-0.2.0")), 13)
+	LayerExpectOk((*kBox).SysClose(fd))
+	LayerExpectOk((*kBox).SysRename(b"/opt/app/cfg/v1.txt", b"/opt/app/cfg/v2.txt"))
+	LayerExpectOk((*kBox).SysSync())
+
+	let probe = LayerExpectOk((*kBox).SysReadDirPacked(b"/opt/app/cfg", 0u8, rd.AsSlice()[0..0]))
+	t.Equal(probe, 7) // "v2.txt\0"
+	let packed: Array[U8, 16] = Array.Zero()
+	t.Equal(LayerExpectOk((*kBox).SysReadDirPacked(b"/opt/app/cfg", 0u8, packed.AsSlice())), 7)
+	t.Assert(arch.BytesEq(packed.AsSlice()[0..6], b"v2.txt"))
+	t.Equal(packed[6], 0u8)
+	LayerExpectOk((*kBox).Halt())
+}
+
+@Test
+fun TestLayer5DomainSyscallsPal47AndL0RescueShell(t: ^testing.Test) {
+	// 1. Verify PAL-47 contract table completeness: 10 + 11 + 9 + 7 + 10 == 47.
+	t.Equal(kernel.PAL_SYMBOL_COUNT, 47)
+	let tierSum = kernel.PalTierCount(0u8) + kernel.PalTierCount(1u8) + kernel.PalTierCount(2u8) +
+		kernel.PalTierCount(3u8) + kernel.PalTierCount(4u8)
+	t.Equal(tierSum, 47)
+	var sym: U16 = 0u16
+	for sym < 47u16 {
+		let desc = LayerExpectOk(kernel.PalSymbolInfo(sym))
+		t.Equal(desc.id, sym)
+		sym += 1u16
+	}
+	match kernel.PalSymbolInfo(47u16) {
+		.Ok(_) => panic "expected Unsupported for PAL id 47"
+		.Err(e) => t.Equal(e.kind, arch.OsErrorKind.Unsupported)
+	}
+
+	// Boot LoongArch64 kernel and exercise all 7 syscall domains + PAL-47 + L0 rescue shell.
+	let blkBox = box drivers.KernelBlockDevice.NewRam()
+	let cfg = kernel.KernelConfig.Default(.LoongArch64, 0x9000_0000u64, 1024u64 * 1024u64)
+	let nicBox = box drivers.KernelNetDevice.NewLoopback(cfg.netConfig.mac, net_bare.DEFAULT_MTU, true)
+	let kBox = box LayerExpectOk(kernel.LinKernel.Boot(cfg, var *blkBox, *nicBox))
+	let out: Array[U8, 512] = Array.Zero()
+
+	// Domain 0x00xx Mem: ABI version & frame alloc/free.
+	let rAbi = (*kBox).DispatchDomainSyscall(
+		kernel.DomainSyscallReq.New(kernel.SYS_MEM_ABI_VERSION, 0u64, 0u64, 0u64, 0u64),
+		b"",
+		b"",
+		b"",
+		out.AsSlice(),
+	)
+	t.Assert(rAbi.IsOk())
+	t.Equal(rAbi.value, kernel.SYSCALL_ABI_VERSION as I64)
+
+	// Domain 0x10xx VFS: MkdirAll + Sync.
+	let rMkdir = (*kBox).DispatchDomainSyscall(
+		kernel.DomainSyscallReq.New(kernel.SYS_VFS_MKDIR_ALL, 0u64, 0u64, 0u64, 0u64),
+		b"/srv/data",
+		b"",
+		b"",
+		out.AsSlice(),
+	)
+	t.Assert(rMkdir.IsOk())
+
+	// Domain 0x20xx Proc: GetPid.
+	let rPid = (*kBox).DispatchDomainSyscall(
+		kernel.DomainSyscallReq.New(kernel.SYS_PROC_GETPID, 0u64, 0u64, 0u64, 0u64),
+		b"",
+		b"",
+		b"",
+		out.AsSlice(),
+	)
+	t.Assert(rPid.IsOk())
+
+	// Domain 0x30xx Net: UDP loopback send/recv.
+	let rNetTx = (*kBox).DispatchDomainSyscall(
+		kernel.DomainSyscallReq.New(kernel.SYS_NET_SEND, cfg.defaultUdpPort as U64, 0u64, 0u64, 0u64),
+		b"",
+		b"",
+		b"dom-net",
+		out.AsSlice(),
+	)
+	t.Assert(rNetTx.IsOk())
+	let rNetRx = (*kBox).DispatchDomainSyscall(
+		kernel.DomainSyscallReq.New(kernel.SYS_NET_RECV, 0u64, 0u64, 0u64, 0u64),
+		b"",
+		b"",
+		b"",
+		out.AsSlice(),
+	)
+	t.Equal(rNetRx.value, 7)
+
+	// Domain 0x40xx IPC/Cap: insert cap + IPC ring push/pop.
+	let rCap = (*kBox).DispatchDomainSyscall(
+		kernel.DomainSyscallReq.New(
+			kernel.SYS_CAP_INSERT,
+			cap.HandleKind.Shm.Code() as U64,
+			0x4000u64,
+			cap.CAP_RIGHT_ALL as U64,
+			0u64,
+		),
+		b"",
+		b"",
+		b"",
+		out.AsSlice(),
+	)
+	t.Assert(rCap.IsOk())
+	let rPush = (*kBox).DispatchDomainSyscall(
+		kernel.DomainSyscallReq.New(kernel.SYS_IPC_RING_PUSH, 0u64, 0u64, 0u64, 0u64),
+		b"",
+		b"",
+		b"ipc-hello",
+		out.AsSlice(),
+	)
+	t.Equal(rPush.value, 9)
+	let rPop = (*kBox).DispatchDomainSyscall(
+		kernel.DomainSyscallReq.New(kernel.SYS_IPC_RING_POP, 0u64, 0u64, 0u64, 0u64),
+		b"",
+		b"",
+		b"",
+		out.AsSlice(),
+	)
+	t.Equal(rPop.value, 9)
+	t.Assert(arch.BytesEq(out.AsSlice()[0..9], b"ipc-hello"))
+
+	// Domain 0x50xx Dev & 0x60xx Gfx + unknown opcode -> LIN_PAL_ERR_UNSUPPORTED.
+	let rIrq = (*kBox).DispatchDomainSyscall(
+		kernel.DomainSyscallReq.New(kernel.SYS_DEV_IRQ_STATS, 0u64, 0u64, 0u64, 0u64),
+		b"",
+		b"",
+		b"",
+		out.AsSlice(),
+	)
+	t.Assert(rIrq.IsOk() && rIrq.value > 0)
+	let rGfx = (*kBox).DispatchDomainSyscall(
+		kernel.DomainSyscallReq.New(kernel.SYS_GFX_PRESENT, 0u64, 0u64, 0u64, 0u64),
+		b"",
+		b"",
+		b"",
+		out.AsSlice(),
+	)
+	t.Equal(rGfx.value, 1)
+	let rUnknown = (*kBox).DispatchDomainSyscall(
+		kernel.DomainSyscallReq.New(0x9999u32, 0u64, 0u64, 0u64, 0u64),
+		b"",
+		b"",
+		b"",
+		out.AsSlice(),
+	)
+	t.Equal(rUnknown.status, kernel.LIN_PAL_ERR_UNSUPPORTED)
+
+	// PAL-47 live dispatch & unimplemented stub returning LIN_PAL_ERR_UNSUPPORTED.
+	let pAlloc = (*kBox).CallPal(kernel.PAL_ALLOC, 128u64, 0u64, b"", b"", b"", out.AsSlice())
+	t.Assert(pAlloc.IsOk() && pAlloc.value > 0)
+	let pStub = (*kBox).CallPal(kernel.PAL_NET_LISTEN, 0u64, 0u64, b"", b"", b"", out.AsSlice())
+	t.Equal(pStub.status, kernel.LIN_PAL_ERR_UNSUPPORTED)
+
+	// L0 Rescue Shell commands: uname (loongarch64), mm, ps, irq, bus, dmesg.
+	let nUname = LayerExpectOk((*kBox).ExecShell(b"uname", out.AsSlice()))
+	t.Assert(LayerContains(out.AsSlice()[0..nUname], b"loongarch64"))
+	let nMm = LayerExpectOk((*kBox).ExecShell(b"mm", out.AsSlice()))
+	t.Assert(LayerContains(out.AsSlice()[0..nMm], b"mm: extents="))
+	t.Assert(LayerContains(out.AsSlice()[0..nMm], b"dynslab_pages="))
+	let nIrq = LayerExpectOk((*kBox).ExecShell(b"irq", out.AsSlice()))
+	t.Assert(LayerContains(out.AsSlice()[0..nIrq], b"irq: enabled=1"))
+	let nBus = LayerExpectOk((*kBox).ExecShell(b"bus", out.AsSlice()))
+	t.Assert(LayerContains(out.AsSlice()[0..nBus], b"bus: arch=loongarch64"))
+	let nPs = LayerExpectOk((*kBox).ExecShell(b"ps", out.AsSlice()))
+	t.Assert(LayerContains(out.AsSlice()[0..nPs], b"caps="))
+	let nDmesg = LayerExpectOk((*kBox).ExecShell(b"dmesg", out.AsSlice()))
+	t.Assert(LayerContains(out.AsSlice()[0..nDmesg], b"lin-os 0.2.0 boot complete"))
+
+	LayerExpectOk((*kBox).Halt())
+}

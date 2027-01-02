@@ -1,214 +1,40 @@
-//! Zero-GC 4-level (x86_64/AArch64 48-bit) and Sv39 (RISC-V 39-bit) virtual page-table mapper
-//! with R/W/X/U permissions, W^X enforcement, non-present guard pages, unmap, and zero-OOB translation.
+//! Zero-GC 4-level (x86_64/AArch64/LoongArch64 48-bit) and Sv39 (RISC-V 39-bit) virtual page-table
+//! mapper with compact expandable node pools, R/W/X/U permissions, W^X enforcement, guard pages,
+//! unmap, TLB shootdown tracking, and hardware-neutral `arch.MmuFlags` integration (`@file:NoGC`, Layer 1).
 @file:NoGC
 
 import lin_os.arch
 
-/// Hardware page-table entry flag bits.
-pub const PTE_PRESENT: U64 = 1u64 << 0u64
-pub const PTE_READ: U64 = 1u64 << 1u64
-pub const PTE_WRITE: U64 = 1u64 << 2u64
-pub const PTE_EXEC: U64 = 1u64 << 3u64
-pub const PTE_USER: U64 = 1u64 << 4u64
-pub const PTE_GLOBAL: U64 = 1u64 << 5u64
-pub const PTE_ACCESSED: U64 = 1u64 << 6u64
-pub const PTE_DIRTY: U64 = 1u64 << 7u64
-pub const PTE_GUARD: U64 = 1u64 << 8u64
-const PTE_TABLE: U64 = 1u64 << 9u64
-
-/// Mask isolating the 4 KiB-aligned 52-bit physical frame address inside a 64-bit PTE.
-pub const PTE_ADDR_MASK: U64 = 0x000F_FFFF_FFFF_F000u64
-
-/// Number of 64-bit entries per hardware 4 KiB page-table page (`512 = 2^9`).
-pub const PT_ENTRIES_PER_TABLE: I64 = 512
-
-/// Static pool capacity of 4 KiB page-table pages inside a `PageTable` instance.
-pub const MAX_PT_NODES: I64 = 12
-
-/// Virtual address translation paging scheme.
-pub enum PageTableMode {
-	/// 4-level 48-bit canonical paging (x86_64 PML4 / AArch64 4KB granule L0-L3).
-	FourLevel
-	/// 3-level 39-bit canonical paging (RISC-V Sv39).
-	Sv39
-}
-
-def PageTableMode: Eq, ToString {
-	pub fun Eq(self, other: PageTableMode) -> Bool {
-		match self {
-			.FourLevel => match other {
-				.FourLevel => true
-				.Sv39 => false
-			}
-			.Sv39 => match other {
-				.FourLevel => false
-				.Sv39 => true
-			}
-		}
-	}
-
-	pub fun ToString(self) -> String {
-		match self {
-			.FourLevel => "4-level-48bit"
-			.Sv39 => "sv39-39bit"
-		}
-	}
-}
-
-/// Memory access type checked during permission verification.
-pub enum AccessKind {
-	Read
-	Write
-	Exec
-}
-
-/// Declarative virtual page permission flags.
-pub struct PageFlags {
-	pub read: Bool
-	pub write: Bool
-	pub exec: Bool
-	pub user: Bool
-	pub global: Bool
-	pub guard: Bool
-}
-
-def PageFlags {
-	pub fun KernelRo() -> PageFlags {
-		PageFlags{
-			read: true
-			write: false
-			exec: false
-			user: false
-			global: true
-			guard: false
-		}
-	}
-
-	pub fun KernelRw() -> PageFlags {
-		PageFlags{
-			read: true
-			write: true
-			exec: false
-			user: false
-			global: true
-			guard: false
-		}
-	}
-
-	pub fun KernelRx() -> PageFlags {
-		PageFlags{
-			read: true
-			write: false
-			exec: true
-			user: false
-			global: true
-			guard: false
-		}
-	}
-
-	pub fun UserRo() -> PageFlags {
-		PageFlags{
-			read: true
-			write: false
-			exec: false
-			user: true
-			global: false
-			guard: false
-		}
-	}
-
-	pub fun UserRw() -> PageFlags {
-		PageFlags{
-			read: true
-			write: true
-			exec: false
-			user: true
-			global: false
-			guard: false
-		}
-	}
-
-	pub fun UserRx() -> PageFlags {
-		PageFlags{
-			read: true
-			write: false
-			exec: true
-			user: true
-			global: false
-			guard: false
-		}
-	}
-
-	pub fun Guard() -> PageFlags {
-		PageFlags{
-			read: false
-			write: false
-			exec: false
-			user: false
-			global: false
-			guard: true
-		}
-	}
-
-	/// Encodes `PageFlags` into hardware PTE flag bits.
-	pub fun ToBits(self) -> U64 {
-		if self.guard {
-			return PTE_GUARD
-		}
-		var bits = PTE_PRESENT
-		if self.read {
-			bits = bits | PTE_READ
-		}
-		if self.write {
-			bits = bits | PTE_WRITE
-		}
-		if self.exec {
-			bits = bits | PTE_EXEC
-		}
-		if self.user {
-			bits = bits | PTE_USER
-		}
-		if self.global {
-			bits = bits | PTE_GLOBAL
-		}
-		bits
-	}
-
-	/// Decodes `PageFlags` from a raw 64-bit PTE.
-	pub fun FromBits(bits: U64) -> PageFlags {
-		PageFlags{
-			read: (bits & PTE_READ) != 0u64
-			write: (bits & PTE_WRITE) != 0u64
-			exec: (bits & PTE_EXEC) != 0u64
-			user: (bits & PTE_USER) != 0u64
-			global: (bits & PTE_GLOBAL) != 0u64
-			guard: (bits & PTE_GUARD) != 0u64
-		}
-	}
-}
-
-/// Successful virtual-to-physical translation result.
-pub struct TranslationResult {
-	pub physAddr: U64
-	pub flags: PageFlags
-	pub pteRaw: U64
-}
-
 struct PtNode {
-	entries: Array[U64, 512]
+	count: U16
+	overflow: I32
+	indices: Array[U16, 8]
+	ptes: Array[U64, 8]
 }
 
-/// Zero-GC multi-level hardware radix page table supporting 4-level (x86_64/AArch64)
-/// and Sv39 (RISC-V) translation with W^X protection and guard pages.
+def PtNode {
+	fun Empty() -> PtNode {
+		PtNode{
+			count: 0u16
+			overflow: -1i32
+			indices: Array.Zero()
+			ptes: Array.Zero()
+		}
+	}
+}
+
+/// Zero-GC multi-level hardware radix page table supporting 4-level (x86_64/AArch64/LoongArch64)
+/// and Sv39 (RISC-V) translation with W^X protection, guard pages, and expandable node pools.
 pub struct PageTable {
 	mode: PageTableMode
 	enforceWx: Bool
 	rootNode: I64
 	nodeCount: I64
+	maxInlineNodes: I64
 	mappedPages: I64
 	guardPages: I64
 	tlbFlushes: U64
-	nodes: Array[PtNode, 12]
+	nodes: Array[PtNode, 64]
 }
 
 fun IsCanonicalAddr(mode: PageTableMode, va: U64) -> Bool {
@@ -225,21 +51,24 @@ fun VpnIndex(va: U64, level: I64) -> I64 {
 }
 
 def PageTable {
-	/// Creates an empty page table in `mode` with W^X enforcement enabled by default.
+	/// Creates an empty page table in `mode` with W^X enforcement enabled and 64 inline radix nodes.
 	pub fun New(mode: PageTableMode) -> PageTable {
+		var nodes: Array[PtNode, 64] = Array.Zero()
+		nodes[0] = PtNode.Empty()
 		PageTable{
 			mode: mode
 			enforceWx: true
 			rootNode: 0
 			nodeCount: 1
+			maxInlineNodes: PT_INLINE_NODES
 			mappedPages: 0
 			guardPages: 0
 			tlbFlushes: 0u64
-			nodes: Array.Zero()
+			nodes: nodes
 		}
 	}
 
-	/// Creates a page table matching `arch` (`FourLevel` for x86_64/AArch64, `Sv39` for RISC-V).
+	/// Creates a page table matching `arch` (`Sv39` for RISC-V, `FourLevel` for x86_64/AArch64/LoongArch64).
 	pub fun ForArch(archKind: arch.ArchKind) -> PageTable {
 		match archKind {
 			.Riscv64 => PageTable.New(.Sv39)
@@ -250,6 +79,15 @@ def PageTable {
 	/// Configures whether writable + executable (`W^X`) mappings are rejected.
 	pub fun SetEnforceWx(var self, enforce: Bool) {
 		self.enforceWx = enforce
+	}
+
+	/// Sets an inline node soft cap (`1..64`) for deterministic OOM / quota enforcement.
+	pub fun SetInlineNodeLimit(var self, limit: I64) -> Unit ! arch.OsError {
+		if limit < self.nodeCount || limit > PT_INLINE_NODES {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: invalid inline page-table node limit"))
+		}
+		self.maxInlineNodes = limit
+		.Ok(.())
 	}
 
 	pub fun Mode(self) -> PageTableMode {
@@ -279,18 +117,80 @@ def PageTable {
 		}
 	}
 
-	fun AllocNode(var self) -> I64 ! arch.OsError {
-		if self.nodeCount >= MAX_PT_NODES {
+	fun AllocInlineNode(var self) -> I64 ! arch.OsError {
+		if self.nodeCount >= self.maxInlineNodes {
 			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: page-table node pool exhausted"))
 		}
 		let id = self.nodeCount
+		self.nodes[id] = PtNode.Empty()
 		self.nodeCount += 1
-		var i: I64 = 0
-		for i < PT_ENTRIES_PER_TABLE {
-			self.nodes[id].entries[i] = 0u64
-			i += 1
-		}
 		.Ok(id)
+	}
+
+	fun GetInlineEntry(self, nodeId: I64, vpnIdx: I64) -> U64 {
+		var cur = nodeId
+		let target = vpnIdx as U16
+		for cur >= 0 && cur < self.nodeCount {
+			let cnt = self.nodes[cur].count as I64
+			var i: I64 = 0
+			for i < cnt {
+				if self.nodes[cur].indices[i] == target {
+					return self.nodes[cur].ptes[i]
+				}
+				i += 1
+			}
+			cur = self.nodes[cur].overflow as I64
+		}
+		0u64
+	}
+
+	fun SetInlineEntry(var self, nodeId: I64, vpnIdx: I64, pte: U64) -> Unit ! arch.OsError {
+		let target = vpnIdx as U16
+		var cur = nodeId
+		var last = nodeId
+		for cur >= 0 && cur < self.nodeCount {
+			let cnt = self.nodes[cur].count as I64
+			var i: I64 = 0
+			for i < cnt {
+				if self.nodes[cur].indices[i] == target {
+					if pte == 0u64 {
+						let lastSlot = cnt - 1
+						self.nodes[cur].indices[i] = self.nodes[cur].indices[lastSlot]
+						self.nodes[cur].ptes[i] = self.nodes[cur].ptes[lastSlot]
+						self.nodes[cur].indices[lastSlot] = 0u16
+						self.nodes[cur].ptes[lastSlot] = 0u64
+						self.nodes[cur].count = lastSlot as U16
+					} else {
+						self.nodes[cur].ptes[i] = pte
+					}
+					return .Ok(.())
+				}
+				i += 1
+			}
+			last = cur
+			cur = self.nodes[cur].overflow as I64
+		}
+		if pte == 0u64 {
+			return .Ok(.())
+		}
+		cur = nodeId
+		for cur >= 0 && cur < self.nodeCount {
+			let cnt = self.nodes[cur].count as I64
+			if cnt < PT_COMPACT_SLOTS {
+				self.nodes[cur].indices[cnt] = target
+				self.nodes[cur].ptes[cnt] = pte
+				self.nodes[cur].count = (cnt + 1) as U16
+				return .Ok(.())
+			}
+			last = cur
+			cur = self.nodes[cur].overflow as I64
+		}
+		let nextId = try self.AllocInlineNode()
+		self.nodes[last].overflow = nextId as I32
+		self.nodes[nextId].indices[0] = target
+		self.nodes[nextId].ptes[0] = pte
+		self.nodes[nextId].count = 1u16
+		.Ok(.())
 	}
 
 	fun WalkOrCreateLeaf(var self, virtAddr: U64) -> I64 ! arch.OsError {
@@ -298,10 +198,11 @@ def PageTable {
 		var level = self.TopLevel()
 		for level > 0 {
 			let idx = VpnIndex(virtAddr, level)
-			let pte = self.nodes[cur].entries[idx]
+			let pte = self.GetInlineEntry(cur, idx)
 			if (pte & PTE_PRESENT) == 0u64 {
-				let child = try self.AllocNode()
-				self.nodes[cur].entries[idx] = PTE_PRESENT | PTE_TABLE | ((child as U64) << 12u64)
+				let child = try self.AllocInlineNode()
+				let link = PTE_PRESENT | PTE_TABLE | ((child as U64) << 12u64)
+				try self.SetInlineEntry(cur, idx, link)
 				cur = child
 			} else {
 				if (pte & PTE_TABLE) == 0u64 {
@@ -323,7 +224,7 @@ def PageTable {
 		var level = self.TopLevel()
 		for level > 0 {
 			let idx = VpnIndex(virtAddr, level)
-			let pte = self.nodes[cur].entries[idx]
+			let pte = self.GetInlineEntry(cur, idx)
 			if (pte & PTE_PRESENT) == 0u64 || (pte & PTE_TABLE) == 0u64 {
 				return -1
 			}
@@ -356,14 +257,22 @@ def PageTable {
 		}
 		let leaf = try self.WalkOrCreateLeaf(virtAddr)
 		let idx = VpnIndex(virtAddr, 0)
-		let existing = self.nodes[leaf].entries[idx]
+		let existing = self.GetInlineEntry(leaf, idx)
 		if (existing & (PTE_PRESENT | PTE_GUARD)) != 0u64 {
 			return .Err(arch.NewOsError(.AlreadyMapped, "lin-os.mm: virtual page already mapped"))
 		}
-		self.nodes[leaf].entries[idx] = (physAddr & PTE_ADDR_MASK) | flags.ToBits()
+		try self.SetInlineEntry(leaf, idx, (physAddr & PTE_ADDR_MASK) | flags.ToBits())
 		self.mappedPages += 1
 		self.tlbFlushes += 1u64
 		.Ok(.())
+	}
+
+	/// Maps a 4 KiB page using hardware-neutral `arch.MmuFlags`, returning `WxViolation` on W^X breach.
+	pub fun MapPageMmu(var self, virtAddr: U64, physAddr: U64, flags: arch.MmuFlags) -> Unit ! arch.OsError {
+		if self.enforceWx && !flags.IsWxValid() {
+			return .Err(arch.NewOsError(.WxViolation, "lin-os.mm: W^X violation in MapPageMmu"))
+		}
+		self.MapPage(virtAddr, physAddr, PageFlags.FromMmuFlags(flags))
 	}
 
 	/// Installs an unaccessible non-present guard page at `virtAddr` to trap stack/heap overflows.
@@ -376,11 +285,11 @@ def PageTable {
 		}
 		let leaf = try self.WalkOrCreateLeaf(virtAddr)
 		let idx = VpnIndex(virtAddr, 0)
-		let existing = self.nodes[leaf].entries[idx]
+		let existing = self.GetInlineEntry(leaf, idx)
 		if (existing & (PTE_PRESENT | PTE_GUARD)) != 0u64 {
 			return .Err(arch.NewOsError(.AlreadyMapped, "lin-os.mm: virtual page already mapped"))
 		}
-		self.nodes[leaf].entries[idx] = PTE_GUARD
+		try self.SetInlineEntry(leaf, idx, PTE_GUARD)
 		self.guardPages += 1
 		self.tlbFlushes += 1u64
 		.Ok(.())
@@ -422,7 +331,7 @@ def PageTable {
 			return .Err(arch.NewOsError(.NotMapped, "lin-os.mm: page not mapped"))
 		}
 		let idx = VpnIndex(virtAddr, 0)
-		let existing = self.nodes[leaf].entries[idx]
+		let existing = self.GetInlineEntry(leaf, idx)
 		if (existing & PTE_GUARD) != 0u64 {
 			return .Err(arch.NewOsError(.GuardPageFault, "lin-os.mm: cannot ProtectPage a guard page"))
 		}
@@ -430,7 +339,7 @@ def PageTable {
 			return .Err(arch.NewOsError(.NotMapped, "lin-os.mm: page not mapped"))
 		}
 		let pa = existing & PTE_ADDR_MASK
-		self.nodes[leaf].entries[idx] = pa | flags.ToBits()
+		try self.SetInlineEntry(leaf, idx, pa | flags.ToBits())
 		self.tlbFlushes += 1u64
 		.Ok(.())
 	}
@@ -448,9 +357,9 @@ def PageTable {
 			return .Err(arch.NewOsError(.NotMapped, "lin-os.mm: cannot unmap unmapped page"))
 		}
 		let idx = VpnIndex(virtAddr, 0)
-		let existing = self.nodes[leaf].entries[idx]
+		let existing = self.GetInlineEntry(leaf, idx)
 		if (existing & PTE_GUARD) != 0u64 {
-			self.nodes[leaf].entries[idx] = 0u64
+			try self.SetInlineEntry(leaf, idx, 0u64)
 			self.guardPages -= 1
 			self.tlbFlushes += 1u64
 			return .Ok(0u64)
@@ -459,7 +368,7 @@ def PageTable {
 			return .Err(arch.NewOsError(.NotMapped, "lin-os.mm: cannot unmap unmapped page"))
 		}
 		let pa = existing & PTE_ADDR_MASK
-		self.nodes[leaf].entries[idx] = 0u64
+		try self.SetInlineEntry(leaf, idx, 0u64)
 		self.mappedPages -= 1
 		self.tlbFlushes += 1u64
 		.Ok(pa)
@@ -475,7 +384,7 @@ def PageTable {
 			return .Err(arch.NewOsError(.NotMapped, "lin-os.mm: virtual address not mapped"))
 		}
 		let idx = VpnIndex(virtAddr, 0)
-		let pte = self.nodes[leaf].entries[idx]
+		let pte = self.GetInlineEntry(leaf, idx)
 		if (pte & PTE_GUARD) != 0u64 {
 			return .Err(arch.NewOsError(.GuardPageFault, "lin-os.mm: guard page fault"))
 		}

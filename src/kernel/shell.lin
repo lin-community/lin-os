@@ -15,6 +15,10 @@ pub enum ShellCmdKind {
 	Ps
 	Halt
 	Help
+	Mm
+	Irq
+	Bus
+	Dmesg
 	Unknown
 }
 
@@ -32,6 +36,10 @@ def ShellCmdKind: Eq {
 			.Halt => 8u8
 			.Help => 9u8
 			.Unknown => 10u8
+			.Mm => 11u8
+			.Irq => 12u8
+			.Bus => 13u8
+			.Dmesg => 14u8
 		}
 	}
 
@@ -117,6 +125,14 @@ pub fun ParseShellLine(line: Slice[U8]) -> ParsedShellCmd {
 		kind = .Halt
 	} else if arch.BytesEq(cmd, b"help") {
 		kind = .Help
+	} else if arch.BytesEq(cmd, b"mm") {
+		kind = .Mm
+	} else if arch.BytesEq(cmd, b"irq") {
+		kind = .Irq
+	} else if arch.BytesEq(cmd, b"bus") {
+		kind = .Bus
+	} else if arch.BytesEq(cmd, b"dmesg") {
+		kind = .Dmesg
 	}
 	ParsedShellCmd{
 		kind: kind

@@ -1,0 +1,580 @@
+//! Zero-GC in-memory long-path `TmpFs` supporting paths up to `512` bytes, nested directories,
+//! `MkdirAll`, `Rename`, `Unlink`, `ReadDirPacked`, and fail-closed quota enforcement (`@file:NoGC`, `0` unsafe, Layer 4).
+@file:NoGC
+
+import lin_os.arch
+import lin_os.hal
+
+/// Maximum normalized path length supported by `TmpFs` (`512` bytes, exceeding `fs-bare` 128B limit).
+pub const TMPFS_MAX_PATH_LEN: I64 = 512
+
+/// Maximum concurrent files and directories stored in `TmpFs`.
+pub const TMPFS_MAX_NODES: I64 = 24
+
+/// Packed path arena byte capacity (`4096` bytes across all live nodes).
+pub const TMPFS_PATH_ARENA_CAP: I64 = 4096
+
+/// Maximum inline file data pool capacity (`8192` bytes).
+pub const TMPFS_DATA_ARENA_CAP: I64 = 8192
+
+struct TmpNode {
+	inUse: Bool
+	isDir: Bool
+	inodeId: U32
+	pathOff: I32
+	pathLen: I32
+	dataOff: I32
+	dataLen: I32
+}
+
+def TmpNode {
+	fun Empty() -> TmpNode {
+		TmpNode{
+			inUse: false
+			isDir: false
+			inodeId: 0u32
+			pathOff: 0i32
+			pathLen: 0i32
+			dataOff: 0i32
+			dataLen: 0i32
+		}
+	}
+}
+
+/// Normalizes an absolute path up to `TMPFS_MAX_PATH_LEN` (`512` B) into `dst`, rejecting
+/// relative paths, `..` traversal, backslashes, NUL/control characters, and overflow.
+pub fun NormalizeLongPath(raw: Slice[U8], dst: Slice[U8]) -> I64 ! arch.OsError {
+	let n = raw.Len()
+	if n == 0 {
+		return .Err(arch.NewOsError(.InvalidInput, "lin-os.vfs: empty tmpfs path"))
+	}
+	if raw[0] != b'/' {
+		return .Err(arch.NewOsError(.PathTraversal, "lin-os.vfs: relative tmpfs path forbidden"))
+	}
+	let maxOut = if dst.Len() < TMPFS_MAX_PATH_LEN {
+		dst.Len()
+	} else {
+		TMPFS_MAX_PATH_LEN
+	}
+	var outLen: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		for i < n && raw[i] == b'/' {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		let segStart = i
+		for i < n && raw[i] != b'/' {
+			let b = raw[i]
+			if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 || b == b'\\' {
+				return .Err(arch.NewOsError(.PathTraversal, "lin-os.vfs: illegal byte in tmpfs path"))
+			}
+			i += 1
+		}
+		let segLen = i - segStart
+		if segLen == 1 && raw[segStart] == b'.' {
+			continue
+		}
+		if segLen == 2 && raw[segStart] == b'.' && raw[segStart + 1] == b'.' {
+			return .Err(arch.NewOsError(.PathTraversal, "lin-os.vfs: '..' traversal forbidden in tmpfs"))
+		}
+		if outLen + 1 + segLen > maxOut {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.vfs: tmpfs path exceeds 512 bytes"))
+		}
+		dst[outLen] = b'/'
+		outLen += 1
+		var k: I64 = 0
+		for k < segLen {
+			dst[outLen] = raw[segStart + k]
+			outLen += 1
+			k += 1
+		}
+	}
+	if outLen == 0 {
+		if maxOut < 1 {
+			return .Err(arch.NewOsError(.BufferTooSmall, "lin-os.vfs: tmpfs path output buffer empty"))
+		}
+		dst[0] = b'/'
+		outLen = 1
+	}
+	.Ok(outLen)
+}
+
+fun ParentEndIndex(path: Slice[U8]) -> I64 {
+	let n = path.Len()
+	if n <= 1 {
+		return 1
+	}
+	var i = n - 1
+	for i > 0 {
+		if path[i] == b'/' {
+			return i
+		}
+		i -= 1
+	}
+	1
+}
+
+/// Deterministic zero-GC long-path in-memory `TmpFs` implementing `hal.VfsOps`.
+pub struct TmpFs {
+	quotaBytes: I64
+	nodeCount: I64
+	pathCursor: I64
+	dataCursor: I64
+	usedDataBytes: I64
+	nextInode: U32
+	pub generation: U64
+	nodes: Array[TmpNode, 24]
+	pathPool: Array[U8, 4096]
+	dataPool: Array[U8, 8192]
+}
+
+def TmpFs {
+	/// Creates an empty `TmpFs` with root directory `/` and a fail-closed data quota (`1..8192` B).
+	pub fun New(quotaBytes: I64) -> TmpFs ! arch.OsError {
+		if quotaBytes <= 0 || quotaBytes > TMPFS_DATA_ARENA_CAP {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.vfs: tmpfs quota out of range [1, 8192]"))
+		}
+		var nodes: Array[TmpNode, 24] = Array.Zero()
+		var i: I64 = 0
+		for i < TMPFS_MAX_NODES {
+			nodes[i] = TmpNode.Empty()
+			i += 1
+		}
+		var pPool: Array[U8, 4096] = Array.Zero()
+		pPool[0] = b'/'
+		nodes[0] = TmpNode{
+			inUse: true
+			isDir: true
+			inodeId: 1u32
+			pathOff: 0i32
+			pathLen: 1i32
+			dataOff: 0i32
+			dataLen: 0i32
+		}
+		.Ok(TmpFs{
+			quotaBytes: quotaBytes
+			nodeCount: 1
+			pathCursor: 1
+			dataCursor: 0
+			usedDataBytes: 0
+			nextInode: 2u32
+			generation: 1u64
+			nodes: nodes
+			pathPool: pPool
+			dataPool: Array.Zero()
+		})
+	}
+
+	/// Creates directory `rawPath` and any missing intermediate parent directories.
+	pub fun MkdirAll(var self, rawPath: Slice[U8]) -> Unit ! arch.OsError {
+		var buf: Array[U8, 512] = Array.Zero()
+		let pLen = try NormalizeLongPath(rawPath, buf.AsSlice())
+		let norm = buf.AsSlice()[0..pLen]
+		if pLen == 1 {
+			return .Ok(.())
+		}
+		var i: I64 = 1
+		for i <= pLen {
+			if i == pLen || norm[i] == b'/' {
+				let sub = norm[0..i]
+				let existing = self.FindNode(sub)
+				if existing >= 0 {
+					if !self.nodes[existing].isDir {
+						return .Err(arch.NewOsError(.AlreadyExists, "lin-os.vfs: tmpfs path component is a file"))
+					}
+				} else {
+					_ = try self.InsertNode(sub, true)
+				}
+			}
+			i += 1
+		}
+		self.generation += 1u64
+		.Ok(.())
+	}
+
+	/// Creates or overwrites regular file `rawPath` with `data`, enforcing parent existence and quota.
+	pub fun WriteFile(var self, rawPath: Slice[U8], data: Slice[U8]) -> I64 ! arch.OsError {
+		var buf: Array[U8, 512] = Array.Zero()
+		let pLen = try NormalizeLongPath(rawPath, buf.AsSlice())
+		let norm = buf.AsSlice()[0..pLen]
+		if pLen == 1 {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.vfs: cannot write to root directory"))
+		}
+		let parentEnd = ParentEndIndex(norm)
+		let parentSlice = if parentEnd == 0 {
+			norm[0..1]
+		} else {
+			norm[0..parentEnd]
+		}
+		let parentSlot = self.FindNode(parentSlice)
+		if parentSlot < 0 || !self.nodes[parentSlot].isDir {
+			return .Err(arch.NewOsError(.NotFound, "lin-os.vfs: tmpfs parent directory not found"))
+		}
+
+		let existing = self.FindNode(norm)
+		let oldLen = if existing >= 0 {
+			self.nodes[existing].dataLen as I64
+		} else {
+			0
+		}
+		if existing >= 0 && self.nodes[existing].isDir {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.vfs: cannot write file over directory"))
+		}
+		let newUsed = self.usedDataBytes - oldLen + data.Len()
+		if newUsed > self.quotaBytes {
+			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.vfs: tmpfs byte quota exceeded"))
+		}
+		if self.dataCursor + data.Len() > TMPFS_DATA_ARENA_CAP {
+			self.CompactDataPool()
+			if self.dataCursor + data.Len() > TMPFS_DATA_ARENA_CAP {
+				return .Err(arch.NewOsError(.OutOfMemory, "lin-os.vfs: tmpfs data arena full"))
+			}
+		}
+		let slot = if existing >= 0 {
+			existing
+		} else {
+			try self.InsertNode(norm, false)
+		}
+		let dOff = self.dataCursor
+		if data.Len() > 0 {
+			try arch.CopyBytes(self.dataPool.AsSlice(), dOff, data, 0, data.Len())
+			self.dataCursor += data.Len()
+		}
+		self.nodes[slot].dataOff = dOff as I32
+		self.nodes[slot].dataLen = data.Len() as I32
+		self.usedDataBytes = newUsed
+		self.generation += 1u64
+		.Ok(data.Len())
+	}
+
+	/// Reads up to `dst.Len()` bytes from regular file `rawPath` starting at `offset`.
+	pub fun ReadFile(self, rawPath: Slice[U8], offset: I64, dst: Slice[U8]) -> I64 ! arch.OsError {
+		if offset < 0 {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.vfs: negative tmpfs read offset"))
+		}
+		var buf: Array[U8, 512] = Array.Zero()
+		let pLen = try NormalizeLongPath(rawPath, buf.AsSlice())
+		let slot = self.FindNode(buf.AsSlice()[0..pLen])
+		if slot < 0 {
+			return .Err(arch.NewOsError(.NotFound, "lin-os.vfs: tmpfs file not found"))
+		}
+		if self.nodes[slot].isDir {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.vfs: cannot read directory as file"))
+		}
+		let total = self.nodes[slot].dataLen as I64
+		if offset >= total || dst.Len() == 0 {
+			return .Ok(0)
+		}
+		let avail = total - offset
+		let n = if dst.Len() < avail { dst.Len() } else { avail }
+		try arch.CopyBytes(dst, 0, self.dataPool.AsSlice(), self.nodes[slot].dataOff as I64 + offset, n)
+		.Ok(n)
+	}
+
+	/// Renames a file or empty directory from `oldRaw` to `newRaw`.
+	pub fun Rename(var self, oldRaw: Slice[U8], newRaw: Slice[U8]) -> Unit ! arch.OsError {
+		var oldBuf: Array[U8, 512] = Array.Zero()
+		var newBuf: Array[U8, 512] = Array.Zero()
+		let oldLen = try NormalizeLongPath(oldRaw, oldBuf.AsSlice())
+		let newLen = try NormalizeLongPath(newRaw, newBuf.AsSlice())
+		let oldSlice = oldBuf.AsSlice()[0..oldLen]
+		let newSlice = newBuf.AsSlice()[0..newLen]
+		if oldLen == 1 || newLen == 1 {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.vfs: cannot rename root directory"))
+		}
+		let srcSlot = self.FindNode(oldSlice)
+		if srcSlot < 0 {
+			return .Err(arch.NewOsError(.NotFound, "lin-os.vfs: tmpfs rename source not found"))
+		}
+		if arch.BytesEq(oldSlice, newSlice) {
+			return .Ok(.())
+		}
+		let pEnd = ParentEndIndex(newSlice)
+		let parentSlice = if pEnd == 0 {
+			newSlice[0..1]
+		} else {
+			newSlice[0..pEnd]
+		}
+		let parentSlot = self.FindNode(parentSlice)
+		if parentSlot < 0 || !self.nodes[parentSlot].isDir {
+			return .Err(arch.NewOsError(.NotFound, "lin-os.vfs: tmpfs rename destination parent missing"))
+		}
+		if self.nodes[srcSlot].isDir && self.HasChildren(oldSlice) {
+			return .Err(arch.NewOsError(.InvalidState, "lin-os.vfs: cannot rename non-empty tmpfs directory"))
+		}
+		let dstSlot = self.FindNode(newSlice)
+		if dstSlot >= 0 {
+			if self.nodes[dstSlot].isDir != self.nodes[srcSlot].isDir {
+				return .Err(arch.NewOsError(.InvalidInput, "lin-os.vfs: tmpfs rename file/dir type mismatch"))
+			}
+			if self.nodes[dstSlot].isDir && self.HasChildren(newSlice) {
+				return .Err(arch.NewOsError(.InvalidState, "lin-os.vfs: tmpfs rename target directory not empty"))
+			}
+			self.usedDataBytes -= self.nodes[dstSlot].dataLen as I64
+			self.nodes[dstSlot] = TmpNode.Empty()
+			self.nodeCount -= 1
+		}
+		let pOff = try self.AllocPathSpace(newSlice)
+		self.nodes[srcSlot].pathOff = pOff as I32
+		self.nodes[srcSlot].pathLen = newLen as I32
+		self.generation += 1u64
+		.Ok(.())
+	}
+
+	/// Removes a file or empty directory from `TmpFs`.
+	pub fun Unlink(var self, rawPath: Slice[U8]) -> Unit ! arch.OsError {
+		var buf: Array[U8, 512] = Array.Zero()
+		let pLen = try NormalizeLongPath(rawPath, buf.AsSlice())
+		if pLen == 1 {
+			return .Err(arch.NewOsError(.PermissionDenied, "lin-os.vfs: cannot unlink tmpfs root"))
+		}
+		let norm = buf.AsSlice()[0..pLen]
+		let slot = self.FindNode(norm)
+		if slot < 0 {
+			return .Err(arch.NewOsError(.NotFound, "lin-os.vfs: tmpfs path not found"))
+		}
+		if self.nodes[slot].isDir && self.HasChildren(norm) {
+			return .Err(arch.NewOsError(.InvalidState, "lin-os.vfs: tmpfs directory not empty"))
+		}
+		self.usedDataBytes -= self.nodes[slot].dataLen as I64
+		self.nodes[slot] = TmpNode.Empty()
+		self.nodeCount -= 1
+		self.generation += 1u64
+		.Ok(.())
+	}
+
+	/// Returns unified `VfsStat` metadata for `rawPath`.
+	pub fun Stat(self, rawPath: Slice[U8]) -> VfsStat ! arch.OsError {
+		var buf: Array[U8, 512] = Array.Zero()
+		let pLen = try NormalizeLongPath(rawPath, buf.AsSlice())
+		let slot = self.FindNode(buf.AsSlice()[0..pLen])
+		if slot < 0 {
+			return .Err(arch.NewOsError(.NotFound, "lin-os.vfs: tmpfs path not found"))
+		}
+		let nd = self.nodes[slot]
+		.Ok(VfsStat{
+			isVirtual: true
+			isDir: nd.isDir
+			size: nd.dataLen as U32
+			inodeId: nd.inodeId
+			generation: self.generation
+		})
+	}
+
+	/// Serializes direct child names of directory `rawPath` delimited by `delimiter` into `dst`
+	/// (`dst.Len() == 0` returns probe size without writing).
+	pub fun ReadDirPacked(self, rawPath: Slice[U8], delimiter: U8, dst: Slice[U8]) -> I64 ! arch.OsError {
+		var buf: Array[U8, 512] = Array.Zero()
+		let pLen = try NormalizeLongPath(rawPath, buf.AsSlice())
+		let dirSlice = buf.AsSlice()[0..pLen]
+		let dirSlot = self.FindNode(dirSlice)
+		if dirSlot < 0 {
+			return .Err(arch.NewOsError(.NotFound, "lin-os.vfs: tmpfs directory not found"))
+		}
+		if !self.nodes[dirSlot].isDir {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.vfs: tmpfs ReadDirPacked target is not a directory"))
+		}
+		var needed: I64 = 0
+		var i: I64 = 0
+		for i < TMPFS_MAX_NODES {
+			let nameLen = self.DirectChildNameLen(i, dirSlice)
+			if nameLen > 0 {
+				needed += nameLen + 1
+			}
+			i += 1
+		}
+		if dst.Len() == 0 {
+			return .Ok(needed)
+		}
+		if dst.Len() < needed {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.vfs: tmpfs ReadDirPacked buffer too small"))
+		}
+		var pos: I64 = 0
+		i = 0
+		for i < TMPFS_MAX_NODES {
+			let nameLen = self.DirectChildNameLen(i, dirSlice)
+			if nameLen > 0 {
+				let nd = self.nodes[i]
+				let childStart = (nd.pathOff + nd.pathLen) as I64 - nameLen
+				pos = arch.AppendBytes(dst, pos, self.pathPool.AsSlice()[childStart..childStart + nameLen])
+				pos = arch.AppendByte(dst, pos, delimiter)
+			}
+			i += 1
+		}
+		.Ok(pos)
+	}
+
+	fun DirectChildNameLen(self, slot: I64, dirSlice: Slice[U8]) -> I64 {
+		let nd = self.nodes[slot]
+		if !nd.inUse || nd.pathLen as I64 <= dirSlice.Len() {
+			return 0
+		}
+		let pOff = nd.pathOff as I64
+		let pLen = nd.pathLen as I64
+		let pSlice = self.pathPool.AsSlice()[pOff..pOff + pLen]
+		if !arch.BytesStartsWith(pSlice, dirSlice) {
+			return 0
+		}
+		let sepIdx = if dirSlice.Len() == 1 {
+			1
+		} else {
+			dirSlice.Len() + 1
+		}
+		if dirSlice.Len() > 1 && pSlice[dirSlice.Len()] != b'/' {
+			return 0
+		}
+		if sepIdx >= pLen {
+			return 0
+		}
+		var k = sepIdx
+		for k < pLen {
+			if pSlice[k] == b'/' {
+				return 0
+			}
+			k += 1
+		}
+		pLen - sepIdx
+	}
+
+	fun HasChildren(self, dirSlice: Slice[U8]) -> Bool {
+		var i: I64 = 0
+		for i < TMPFS_MAX_NODES {
+			if self.DirectChildNameLen(i, dirSlice) > 0 {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+
+	fun FindNode(self, norm: Slice[U8]) -> I64 {
+		var i: I64 = 0
+		for i < TMPFS_MAX_NODES {
+			let nd = self.nodes[i]
+			if nd.inUse && nd.pathLen as I64 == norm.Len() {
+				let off = nd.pathOff as I64
+				if arch.BytesEq(self.pathPool.AsSlice()[off..off + nd.pathLen as I64], norm) {
+					return i
+				}
+			}
+			i += 1
+		}
+		-1
+	}
+
+	fun InsertNode(var self, norm: Slice[U8], isDir: Bool) -> I64 ! arch.OsError {
+		var freeSlot: I64 = -1
+		var i: I64 = 0
+		for i < TMPFS_MAX_NODES {
+			if !self.nodes[i].inUse {
+				freeSlot = i
+				break
+			}
+			i += 1
+		}
+		if freeSlot < 0 {
+			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.vfs: tmpfs inode table full"))
+		}
+		let pOff = try self.AllocPathSpace(norm)
+		let ino = self.nextInode
+		self.nextInode += 1u32
+		self.nodes[freeSlot] = TmpNode{
+			inUse: true
+			isDir: isDir
+			inodeId: ino
+			pathOff: pOff as I32
+			pathLen: norm.Len() as I32
+			dataOff: 0i32
+			dataLen: 0i32
+		}
+		self.nodeCount += 1
+		.Ok(freeSlot)
+	}
+
+	fun AllocPathSpace(var self, norm: Slice[U8]) -> I64 ! arch.OsError {
+		if self.pathCursor + norm.Len() > TMPFS_PATH_ARENA_CAP {
+			self.CompactPathPool()
+			if self.pathCursor + norm.Len() > TMPFS_PATH_ARENA_CAP {
+				return .Err(arch.NewOsError(.OutOfMemory, "lin-os.vfs: tmpfs path arena full"))
+			}
+		}
+		let off = self.pathCursor
+		try arch.CopyBytes(self.pathPool.AsSlice(), off, norm, 0, norm.Len())
+		self.pathCursor += norm.Len()
+		.Ok(off)
+	}
+
+	fun CompactPathPool(var self) {
+		var scratch: Array[U8, 4096] = Array.Zero()
+		var cur: I64 = 0
+		var i: I64 = 0
+		for i < TMPFS_MAX_NODES {
+			if self.nodes[i].inUse {
+				let oldOff = self.nodes[i].pathOff as I64
+				let n = self.nodes[i].pathLen as I64
+				_ = arch.CopyBytes(scratch.AsSlice(), cur, self.pathPool.AsSlice(), oldOff, n)
+				self.nodes[i].pathOff = cur as I32
+				cur += n
+			}
+			i += 1
+		}
+		self.pathPool = scratch
+		self.pathCursor = cur
+	}
+
+	fun CompactDataPool(var self) {
+		var scratch: Array[U8, 8192] = Array.Zero()
+		var cur: I64 = 0
+		var i: I64 = 0
+		for i < TMPFS_MAX_NODES {
+			if self.nodes[i].inUse && !self.nodes[i].isDir && self.nodes[i].dataLen > 0i32 {
+				let oldOff = self.nodes[i].dataOff as I64
+				let n = self.nodes[i].dataLen as I64
+				_ = arch.CopyBytes(scratch.AsSlice(), cur, self.dataPool.AsSlice(), oldOff, n)
+				self.nodes[i].dataOff = cur as I32
+				cur += n
+			}
+			i += 1
+		}
+		self.dataPool = scratch
+		self.dataCursor = cur
+	}
+
+	pub fun NodeCount(self) -> I64 {
+		self.nodeCount
+	}
+
+	pub fun UsedBytes(self) -> I64 {
+		self.usedDataBytes
+	}
+
+	pub fun QuotaBytes(self) -> I64 {
+		self.quotaBytes
+	}
+}
+
+def TmpFs: hal.VfsOps {
+	pub fun StatSize(self, path: Slice[U8]) -> I64 ! arch.OsError {
+		let st = try self.Stat(path)
+		.Ok(st.size as I64)
+	}
+
+	pub fun MkdirAllPath(var self, path: Slice[U8]) -> Unit ! arch.OsError {
+		self.MkdirAll(path)
+	}
+
+	pub fun RenamePath(var self, oldPath: Slice[U8], newPath: Slice[U8]) -> Unit ! arch.OsError {
+		self.Rename(oldPath, newPath)
+	}
+
+	pub fun UnlinkPath(var self, path: Slice[U8]) -> Unit ! arch.OsError {
+		self.Unlink(path)
+	}
+
+	pub fun SyncFs(var self) -> Unit ! arch.OsError {
+		.Ok(.())
+	}
+}

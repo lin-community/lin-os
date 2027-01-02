@@ -1,0 +1,217 @@
+//! External expandable page-table node pool (`PtNodePool`) and spillover mapping/translation
+//! methods for `PageTable` (`64` inline + `256` external nodes = `320` total) (`@file:NoGC`, Layer 1).
+@file:NoGC
+
+import lin_os.arch
+
+/// External zero-GC expandable page-table node pool (`256` extra radix nodes beyond inline `64`).
+pub struct PtNodePool {
+	usedNodes: I64
+	maxNodes: I64
+	nodes: Array[PtNode, 256]
+}
+
+def PtNodePool {
+	/// Creates an empty external node pool with up to `PT_EXT_POOL_NODES = 256` nodes.
+	pub fun New() -> PtNodePool {
+		PtNodePool{ usedNodes: 0; maxNodes: PT_EXT_POOL_NODES; nodes: Array.Zero() }
+	}
+
+	/// Creates an external node pool bounded to `limit` nodes (`1..256`) for quota/OOM testing.
+	pub fun WithLimit(limit: I64) -> PtNodePool ! arch.OsError {
+		if limit <= 0 || limit > PT_EXT_POOL_NODES {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: PtNodePool limit out of range [1, 256]"))
+		}
+		.Ok(PtNodePool{ usedNodes: 0; maxNodes: limit; nodes: Array.Zero() })
+	}
+
+	pub fun UsedNodes(self) -> I64 {
+		self.usedNodes
+	}
+
+	pub fun MaxNodes(self) -> I64 {
+		self.maxNodes
+	}
+
+	fun AllocExtNode(var self) -> I64 ! arch.OsError {
+		if self.usedNodes >= self.maxNodes {
+			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: external page-table node pool exhausted"))
+		}
+		let idx = self.usedNodes
+		self.nodes[idx] = PtNode.Empty()
+		self.usedNodes += 1
+		.Ok(PT_INLINE_NODES + idx)
+	}
+}
+
+def PageTable {
+	/// Maps a 4 KiB page using both inline nodes (`0..63`) and expandable external `PtNodePool` (`64..319`).
+	pub fun MapPageWithPool(
+		var self,
+		var pool: PtNodePool,
+		virtAddr: U64,
+		physAddr: U64,
+		flags: PageFlags,
+	) -> Unit ! arch.OsError {
+		if (virtAddr & PAGE_SIZE - 1u64) != 0u64 || (physAddr & PAGE_SIZE - 1u64) != 0u64 {
+			return .Err(arch.NewOsError(.AlignmentFault, "lin-os.mm: MapPage addresses must be 4 KiB aligned"))
+		}
+		if !IsCanonicalAddr(self.mode, virtAddr) {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: non-canonical virtual address"))
+		}
+		if (physAddr & ~PTE_ADDR_MASK) != 0u64 {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: physical address exceeds 52-bit PTE width"))
+		}
+		if self.enforceWx && !flags.guard && flags.write && flags.exec {
+			return .Err(arch.NewOsError(.PermissionDenied, "lin-os.mm: W^X violation (writable and executable page)"))
+		}
+		let leaf = try self.WalkOrCreateLeafPool(var pool, virtAddr)
+		let idx = VpnIndex(virtAddr, 0)
+		let existing = self.GetPoolEntry(pool, leaf, idx)
+		if (existing & (PTE_PRESENT | PTE_GUARD)) != 0u64 {
+			return .Err(arch.NewOsError(.AlreadyMapped, "lin-os.mm: virtual page already mapped"))
+		}
+		let entryVal = if flags.guard {
+			PTE_GUARD
+		} else {
+			(physAddr & PTE_ADDR_MASK) | flags.ToBits()
+		}
+		try self.SetPoolEntry(var pool, leaf, idx, entryVal)
+		if flags.guard {
+			self.guardPages += 1
+		} else {
+			self.mappedPages += 1
+		}
+		self.tlbFlushes += 1u64
+		.Ok(.())
+	}
+
+	/// Translates `virtAddr` across both inline nodes and external `PtNodePool`.
+	pub fun TranslateWithPool(self, pool: PtNodePool, virtAddr: U64) -> TranslationResult ! arch.OsError {
+		if !IsCanonicalAddr(self.mode, virtAddr) {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: non-canonical virtual address"))
+		}
+		var cur = self.rootNode
+		var level = self.TopLevel()
+		for level > 0 {
+			let idx = VpnIndex(virtAddr, level)
+			let pte = self.GetPoolEntry(pool, cur, idx)
+			if (pte & PTE_PRESENT) == 0u64 || (pte & PTE_TABLE) == 0u64 {
+				return .Err(arch.NewOsError(.NotMapped, "lin-os.mm: virtual address not mapped"))
+			}
+			cur = ((pte & PTE_ADDR_MASK) >> 12u64) as I64
+			level -= 1
+		}
+		let pte = self.GetPoolEntry(pool, cur, VpnIndex(virtAddr, 0))
+		if (pte & PTE_GUARD) != 0u64 {
+			return .Err(arch.NewOsError(.GuardPageFault, "lin-os.mm: guard page fault"))
+		}
+		if (pte & PTE_PRESENT) == 0u64 {
+			return .Err(arch.NewOsError(.NotMapped, "lin-os.mm: virtual address not mapped"))
+		}
+		let pa = (pte & PTE_ADDR_MASK) | (virtAddr & PAGE_SIZE - 1u64)
+		.Ok(TranslationResult{ physAddr: pa; flags: PageFlags.FromBits(pte); pteRaw: pte })
+	}
+
+	fun AllocAnyNode(var self, var pool: PtNodePool) -> I64 ! arch.OsError {
+		if self.nodeCount < self.maxInlineNodes {
+			return self.AllocInlineNode()
+		}
+		pool.AllocExtNode()
+	}
+
+	fun NodeRef(self, pool: PtNodePool, id: I64) -> PtNode {
+		if id < PT_INLINE_NODES {
+			return self.nodes[id]
+		}
+		pool.nodes[id - PT_INLINE_NODES]
+	}
+
+	fun IsValidPoolNode(self, pool: PtNodePool, id: I64) -> Bool {
+		if id >= 0 && id < self.nodeCount {
+			return true
+		}
+		id >= PT_INLINE_NODES && id < PT_INLINE_NODES + pool.usedNodes
+	}
+
+	fun GetPoolEntry(self, pool: PtNodePool, nodeId: I64, vpnIdx: I64) -> U64 {
+		var cur = nodeId
+		let target = vpnIdx as U16
+		for self.IsValidPoolNode(pool, cur) {
+			let nd = self.NodeRef(pool, cur)
+			var i: I64 = 0
+			for i < nd.count as I64 {
+				if nd.indices[i] == target {
+					return nd.ptes[i]
+				}
+				i += 1
+			}
+			cur = nd.overflow as I64
+		}
+		0u64
+	}
+
+	fun SetPoolEntry(var self, var pool: PtNodePool, nodeId: I64, vpnIdx: I64, pte: U64) -> Unit ! arch.OsError {
+		let target = vpnIdx as U16
+		var cur = nodeId
+		var last = nodeId
+		for self.IsValidPoolNode(pool, cur) {
+			let nd = self.NodeRef(pool, cur)
+			if nd.count as I64 < PT_COMPACT_SLOTS {
+				let c = nd.count as I64
+				if cur < PT_INLINE_NODES {
+					self.nodes[cur].indices[c] = target
+					self.nodes[cur].ptes[c] = pte
+					self.nodes[cur].count = (c + 1) as U16
+				} else {
+					let ei = cur - PT_INLINE_NODES
+					pool.nodes[ei].indices[c] = target
+					pool.nodes[ei].ptes[c] = pte
+					pool.nodes[ei].count = (c + 1) as U16
+				}
+				return .Ok(.())
+			}
+			last = cur
+			cur = nd.overflow as I64
+		}
+		let nextId = try self.AllocAnyNode(var pool)
+		if last < PT_INLINE_NODES {
+			self.nodes[last].overflow = nextId as I32
+		} else {
+			pool.nodes[last - PT_INLINE_NODES].overflow = nextId as I32
+		}
+		if nextId < PT_INLINE_NODES {
+			self.nodes[nextId].indices[0] = target
+			self.nodes[nextId].ptes[0] = pte
+			self.nodes[nextId].count = 1u16
+		} else {
+			let ei = nextId - PT_INLINE_NODES
+			pool.nodes[ei].indices[0] = target
+			pool.nodes[ei].ptes[0] = pte
+			pool.nodes[ei].count = 1u16
+		}
+		.Ok(.())
+	}
+
+	fun WalkOrCreateLeafPool(var self, var pool: PtNodePool, virtAddr: U64) -> I64 ! arch.OsError {
+		var cur = self.rootNode
+		var level = self.TopLevel()
+		for level > 0 {
+			let idx = VpnIndex(virtAddr, level)
+			let pte = self.GetPoolEntry(pool, cur, idx)
+			if (pte & PTE_PRESENT) == 0u64 {
+				let child = try self.AllocAnyNode(var pool)
+				try self.SetPoolEntry(var pool, cur, idx, PTE_PRESENT | PTE_TABLE | ((child as U64) << 12u64))
+				cur = child
+			} else {
+				let child = ((pte & PTE_ADDR_MASK) >> 12u64) as I64
+				if !self.IsValidPoolNode(pool, child) {
+					return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: page-table child index out of bounds"))
+				}
+				cur = child
+			}
+			level -= 1
+		}
+		.Ok(cur)
+	}
+}

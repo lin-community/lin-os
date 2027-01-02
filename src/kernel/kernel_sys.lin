@@ -1,0 +1,405 @@
+//! Legacy and domain-grouped v2.0 syscall dispatchers (`0x00xx..0x60xx`) (`@file:NoGC`, `0` unsafe, Layer 5).
+@file:NoGC
+
+import lin_os.arch
+import lin_os.cap
+import lin_os.mm
+
+/// Legacy 0.1.x enum syscall dispatcher delegated from `LinKernel.DispatchSyscall`.
+fun ExecLegacySyscall(
+	k: ^LinKernel,
+	num: SyscallNum,
+	fd: I32,
+	flags: U32,
+	path: Slice[U8],
+	inBuf: Slice[U8],
+	outBuf: Slice[U8],
+	dstIp: Array[U8, 4],
+	dstPort: U16,
+) -> SyscallResult ! arch.OsError {
+	match num {
+		.SysRead => .Ok(SyscallResult.Value(try k.SysRead(fd, outBuf)))
+		.SysWrite => .Ok(SyscallResult.Value(try k.SysWrite(fd, inBuf)))
+		.SysOpen => .Ok(SyscallResult.Value(try k.SysOpen(path, flags) as I64))
+		.SysClose => {
+			try k.SysClose(fd)
+			.Ok(SyscallResult.Value(0))
+		}
+		.SysYield => .Ok(SyscallResult.Value(try k.SysYield() as I64))
+		.SysNetSend => .Ok(SyscallResult.Value(try k.SysNetSend(dstIp, dstPort, inBuf)))
+		.SysNetRecv => {
+			let res = try k.SysNetRecv(outBuf)
+			.Ok(SyscallResult{
+				value: if res.received { res.len } else { 0 }
+				srcIp: res.srcIp
+				srcPort: res.srcPort
+			})
+		}
+		.SysGetPid => {
+			try k.EnsureRunning()
+			k.RecordSyscallTrap()
+			k.syscallStats.total += 1u64
+			k.syscallStats.misc += 1u64
+			.Ok(SyscallResult.Value(k.sched.CurrentTask() as I64))
+		}
+		.SysUptime => {
+			try k.EnsureRunning()
+			k.RecordSyscallTrap()
+			k.syscallStats.total += 1u64
+			k.syscallStats.misc += 1u64
+			.Ok(SyscallResult.Value(k.clock.nowTicks as I64))
+		}
+		.SysMkdir => {
+			try k.EnsureRunning()
+			k.RecordSyscallTrap()
+			k.syscallStats.total += 1u64
+			k.syscallStats.misc += 1u64
+			try k.vfs.Mkdir(var k.blkDev, path)
+			.Ok(SyscallResult.Value(0))
+		}
+		.SysUnlink => {
+			try k.EnsureRunning()
+			k.RecordSyscallTrap()
+			k.syscallStats.total += 1u64
+			k.syscallStats.misc += 1u64
+			try k.vfs.Unlink(var k.blkDev, path)
+			.Ok(SyscallResult.Value(0))
+		}
+	}
+}
+
+/// Dispatches a domain-grouped v2.0 syscall (`0x00xx` Mem, `0x10xx` VFS, `0x20xx` Proc/Thread,
+/// `0x30xx` Net, `0x40xx` IPC/Cap, `0x50xx` Dev/MMIO/IRQ/DMA, `0x60xx` Gfx).
+/// Unknown or unimplemented opcodes fail closed with `LIN_PAL_ERR_UNSUPPORTED`.
+fun ExecDomainSyscall(
+	k: ^LinKernel,
+	req: DomainSyscallReq,
+	path: Slice[U8],
+	path2: Slice[U8],
+	inBuf: Slice[U8],
+	outBuf: Slice[U8],
+) -> DomainSyscallResp {
+	match k.EnsureRunning() {
+		.Ok(_) => {}
+		.Err(e) => return DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+	}
+	k.RecordSyscallTrap()
+	k.syscallStats.total += 1u64
+	match ClassifySyscallDomain(req.nr) {
+		.Mem => ExecDomainMem(k, req)
+		.Vfs => ExecDomainVfs(k, req, path, path2, inBuf, outBuf)
+		.Proc => ExecDomainProc(k, req)
+		.Net => ExecDomainNet(k, req, inBuf, outBuf)
+		.IpcCap => ExecDomainIpcCap(k, req, inBuf, outBuf)
+		.Dev => ExecDomainDev(k, req)
+		.Gfx => ExecDomainGfx(k, req)
+		.Unknown => DomainSyscallResp.ErrStatus(LIN_PAL_ERR_UNSUPPORTED)
+	}
+}
+
+fun ExecDomainMem(k: ^LinKernel, req: DomainSyscallReq) -> DomainSyscallResp {
+	let nr = req.nr
+	if nr == SYS_MEM_ABI_VERSION {
+		return DomainSyscallResp.OkVal(SYSCALL_ABI_VERSION as I64)
+	}
+	if nr == SYS_MEM_ALLOC_FRAME {
+		return match k.AllocPhysFrame() {
+			.Ok(pa) => DomainSyscallResp.OkVal(pa as I64)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_MEM_FREE_FRAME {
+		return match k.FreePhysFrame(req.arg0) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_MEM_MAP {
+		let flags = arch.MmuFlags.FromBits(req.arg2 as U32)
+		return match k.pageTable.MapPageMmu(req.arg0, req.arg1, flags) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_MEM_UNMAP {
+		return match k.UnmapVirtualPage(req.arg0) {
+			.Ok(pa) => DomainSyscallResp.OkVal(pa as I64)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_MEM_PROTECT {
+		let flags = arch.MmuFlags.FromBits(req.arg1 as U32)
+		if !flags.IsWxValid() {
+			return DomainSyscallResp.ErrStatus(LIN_PAL_ERR_PERM)
+		}
+		return match k.pageTable.ProtectPage(req.arg0, mm.PageFlags.FromMmuFlags(flags)) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_MEM_STATS {
+		return DomainSyscallResp.OkVal(k.frames.FreeBytes() as I64)
+	}
+	DomainSyscallResp.ErrStatus(LIN_PAL_ERR_UNSUPPORTED)
+}
+
+fun ExecDomainVfs(
+	k: ^LinKernel,
+	req: DomainSyscallReq,
+	path: Slice[U8],
+	path2: Slice[U8],
+	inBuf: Slice[U8],
+	outBuf: Slice[U8],
+) -> DomainSyscallResp {
+	let nr = req.nr
+	if nr == SYS_VFS_OPEN {
+		return match k.vfs.Open(var k.blkDev, path, req.arg0 as U32, k.sched.CurrentTask()) {
+			.Ok(fd) => {
+				k.syscallStats.opens += 1u64
+				DomainSyscallResp.OkVal(fd as I64)
+			}
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_VFS_READ {
+		k.syscallStats.reads += 1u64
+		let snap = k.BuildVfsSnapshot()
+		return match k.vfs.Read(k.blkDev, var k.console, snap, req.arg0 as I32, outBuf) {
+			.Ok(n) => DomainSyscallResp.OkVal(n)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_VFS_WRITE {
+		k.syscallStats.writes += 1u64
+		return match k.vfs.Write(var k.blkDev, var k.console, req.arg0 as I32, inBuf) {
+			.Ok(n) => DomainSyscallResp.OkVal(n)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_VFS_CLOSE {
+		k.syscallStats.closes += 1u64
+		return match k.vfs.Close(req.arg0 as I32) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_VFS_STAT {
+		return match k.vfs.Stat(path) {
+			.Ok(st) => DomainSyscallResp.OkVal(st.size as I64)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_VFS_MKDIR_ALL {
+		return match k.vfs.MkdirAll(var k.blkDev, path) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_VFS_UNLINK {
+		return match k.vfs.Unlink(var k.blkDev, path) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_VFS_RENAME {
+		return match k.vfs.Rename(var k.blkDev, path, path2) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_VFS_READDIR {
+		return match k.vfs.ReadDirPacked(path, req.arg0 as U8, outBuf) {
+			.Ok(n) => DomainSyscallResp.OkVal(n)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_VFS_SYNC {
+		return match k.vfs.Sync(var k.blkDev) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	DomainSyscallResp.ErrStatus(LIN_PAL_ERR_UNSUPPORTED)
+}
+
+fun ExecDomainProc(k: ^LinKernel, req: DomainSyscallReq) -> DomainSyscallResp {
+	let nr = req.nr
+	if nr == SYS_PROC_GETPID {
+		return DomainSyscallResp.OkVal(k.sched.CurrentTask() as I64)
+	}
+	if nr == SYS_PROC_YIELD {
+		k.syscallStats.yields += 1u64
+		return DomainSyscallResp.OkVal(k.sched.Yield(var k.irq, var k.ctxHook) as I64)
+	}
+	if nr == SYS_PROC_SPAWN {
+		let prio = if req.arg0 == 0u64 {
+			1u8
+		} else {
+			req.arg0 as U8
+		}
+		let slice = if req.arg1 == 0u64 {
+			5u32
+		} else {
+			req.arg1 as U32
+		}
+		return match k.SpawnTask(prio, slice) {
+			.Ok(id) => DomainSyscallResp.OkVal(id as I64)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_PROC_EXIT {
+		return match k.TerminateTask(req.arg0 as I32) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_PROC_UPTIME {
+		return DomainSyscallResp.OkVal(k.clock.nowTicks as I64)
+	}
+	DomainSyscallResp.ErrStatus(LIN_PAL_ERR_UNSUPPORTED)
+}
+
+fun ExecDomainNet(k: ^LinKernel, req: DomainSyscallReq, inBuf: Slice[U8], outBuf: Slice[U8]) -> DomainSyscallResp {
+	let nr = req.nr
+	if nr == SYS_NET_SEND {
+		let ip = k.netStack.Ipv4Addr()
+		let port = req.arg0 as U16
+		return match k.netStack.UdpSendTo(var k.netDev, k.defaultUdpSock, ip, port, inBuf, k.clock.NowMs()) {
+			.Ok(n) => {
+				k.syscallStats.netSends += 1u64
+				DomainSyscallResp.OkVal(n)
+			}
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(MapNetError(e)))
+		}
+	}
+	if nr == SYS_NET_RECV {
+		_ = k.netStack.Poll(var k.netDev, k.clock.NowMs())
+		return match k.netStack.UdpRecvFrom(k.defaultUdpSock, outBuf) {
+			.Ok(opt) => {
+				k.syscallStats.netRecvs += 1u64
+				match opt {
+					.Some(info) => DomainSyscallResp.OkVal(info.len)
+					.None => DomainSyscallResp.OkVal(0)
+				}
+			}
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(MapNetError(e)))
+		}
+	}
+	if nr == SYS_NET_POLL {
+		return match k.PollNetwork() {
+			.Ok(n) => DomainSyscallResp.OkVal(n)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_NET_STATS {
+		return DomainSyscallResp.OkVal(k.netStack.Stats().rxFrames + k.netStack.Stats().txFrames)
+	}
+	DomainSyscallResp.ErrStatus(LIN_PAL_ERR_UNSUPPORTED)
+}
+
+fun DecodeHandleKind(code: U8) -> cap.HandleKind {
+	match code {
+		1u8 => .File
+		2u8 => .Dir
+		3u8 => .Socket
+		4u8 => .Pipe
+		5u8 => .Shm
+		6u8 => .Irq
+		7u8 => .Mmio
+		8u8 => .Display
+		9u8 => .Process
+		_ => .Empty
+	}
+}
+
+fun ExecDomainIpcCap(k: ^LinKernel, req: DomainSyscallReq, inBuf: Slice[U8], outBuf: Slice[U8]) -> DomainSyscallResp {
+	let nr = req.nr
+	if nr == SYS_CAP_INSERT {
+		let kind = DecodeHandleKind(req.arg0 as U8)
+		return match k.handles.Insert(kind, req.arg1, req.arg2 as U32, k.sched.CurrentTask()) {
+			.Ok(id) => DomainSyscallResp.OkVal(id as I64)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_CAP_GRANT {
+		return match k.handles.Grant(req.arg0 as I32, req.arg1 as I32, req.arg2 as U32) {
+			.Ok(id) => DomainSyscallResp.OkVal(id as I64)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_CAP_REVOKE {
+		return match k.handles.Revoke(req.arg0 as I32) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_CAP_CLOSE {
+		return match k.handles.Close(req.arg0 as I32) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_IPC_RING_PUSH {
+		return match k.shmRing.PushMessage(inBuf) {
+			.Ok(_) => DomainSyscallResp.OkVal(inBuf.Len())
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_IPC_RING_POP {
+		return match k.shmRing.PopMessage(outBuf) {
+			.Ok(n) => DomainSyscallResp.OkVal(n)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	DomainSyscallResp.ErrStatus(LIN_PAL_ERR_UNSUPPORTED)
+}
+
+fun ExecDomainDev(k: ^LinKernel, req: DomainSyscallReq) -> DomainSyscallResp {
+	let nr = req.nr
+	if nr == SYS_DEV_IRQ_STATS {
+		return DomainSyscallResp.OkVal(k.irq.trapTable.totalTraps as I64)
+	}
+	if nr == SYS_DEV_IRQ_ENABLE {
+		k.irq.trapTable.EnableVector(req.arg0 as U32)
+		return DomainSyscallResp.OkVal(0)
+	}
+	if nr == SYS_DEV_IRQ_DISABLE {
+		k.irq.trapTable.DisableVector(req.arg0 as U32)
+		return DomainSyscallResp.OkVal(0)
+	}
+	if nr == SYS_DEV_MMIO_INFO {
+		return DomainSyscallResp.OkVal(k.blkDev.mmioBase as I64)
+	}
+	if nr == SYS_DEV_DMA_ALLOC {
+		return match k.frames.AllocContiguous(req.arg0 as I64) {
+			.Ok(pa) => DomainSyscallResp.OkVal(pa as I64)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	DomainSyscallResp.ErrStatus(LIN_PAL_ERR_UNSUPPORTED)
+}
+
+fun ExecDomainGfx(k: ^LinKernel, req: DomainSyscallReq) -> DomainSyscallResp {
+	let nr = req.nr
+	if nr == SYS_GFX_INFO {
+		let m = k.display.Mode()
+		return DomainSyscallResp.OkVal(((m.width as I64) << 16) | (m.height as I64))
+	}
+	if nr == SYS_GFX_FILL {
+		let x = (req.arg0 & 0xFFFFu64) as U32
+		let y = ((req.arg0 >> 16u64) & 0xFFFFu64) as U32
+		let w = (req.arg1 & 0xFFFFu64) as U32
+		let h = ((req.arg1 >> 16u64) & 0xFFFFu64) as U32
+		return match k.display.FillRect(x, y, w, h, req.arg2 as U32) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if nr == SYS_GFX_PRESENT {
+		return match k.display.Present() {
+			.Ok(seq) => DomainSyscallResp.OkVal(seq as I64)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	DomainSyscallResp.ErrStatus(LIN_PAL_ERR_UNSUPPORTED)
+}

@@ -1,0 +1,219 @@
+//! PAL-47 runtime dispatch handlers mapping Tier 0 / FS / Process / Threads / Net contract calls
+//! onto `LinKernel` (`@file:NoGC`, `0` unsafe, Layer 5).
+@file:NoGC
+
+import lin_os.vfs
+
+/// Dispatches a PAL-47 contract symbol against `k`. Unimplemented or unknown symbols fail closed
+/// with `LIN_PAL_ERR_UNSUPPORTED` (never panics).
+pub fun DispatchPalCall(
+	k: ^LinKernel,
+	symId: U16,
+	arg0: U64,
+	arg1: U64,
+	path: Slice[U8],
+	path2: Slice[U8],
+	inBuf: Slice[U8],
+	outBuf: Slice[U8],
+) -> DomainSyscallResp {
+	match k.EnsureRunning() {
+		.Ok(_) => {}
+		.Err(e) => return DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+	}
+	if symId <= 9u16 {
+		return DispatchPalTier0(k, symId, arg0, inBuf, outBuf)
+	}
+	if symId <= 20u16 {
+		return DispatchPalFs(k, symId, arg0, arg1, path, path2, inBuf, outBuf)
+	}
+	if symId <= 36u16 {
+		return DispatchPalProcThread(k, symId, arg0, arg1, outBuf)
+	}
+	if symId == PAL_NET_RECVFROM {
+		return match k.SysNetRecv(outBuf) {
+			.Ok(r) => DomainSyscallResp.OkVal(if r.received { r.len } else { 0 })
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_NET_SENDTO {
+		let dstIp = k.netStack.Ipv4Addr()
+		let dstPort = if arg0 == 0u64 { 8080u16 } else { arg0 as U16 }
+		return match k.SysNetSend(dstIp, dstPort, inBuf) {
+			.Ok(n) => DomainSyscallResp.OkVal(n)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	DomainSyscallResp.ErrStatus(LIN_PAL_ERR_UNSUPPORTED)
+}
+
+fun DispatchPalTier0(k: ^LinKernel, symId: U16, arg0: U64, inBuf: Slice[U8], outBuf: Slice[U8]) -> DomainSyscallResp {
+	if symId == PAL_ALLOC {
+		return match k.dynSlab.Alloc(var k.frames, arg0 as I64) {
+			.Ok(a) => DomainSyscallResp.OkVal(a.physAddr as I64)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_FREE {
+		return DomainSyscallResp.OkVal(0)
+	}
+	if symId == PAL_CLOCK_MONO_NS || symId == PAL_CLOCK_WALL_NS {
+		return DomainSyscallResp.OkVal((k.clock.NowMs() * 1_000_000u64) as I64)
+	}
+	if symId == PAL_SLEEP_NS {
+		let ticks = arg0 / 1_000_000u64
+		return match k.AdvanceTicks(ticks) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_RANDOM_BYTES {
+		var state = k.clock.nowTicks ^ 0x9E37_79B9_7F4A_7C15u64 ^ k.syscallStats.total + 1u64
+		var i: I64 = 0
+		for i < outBuf.Len() {
+			state = state ^ (state << 13u64)
+			state = state ^ (state >> 7u64)
+			state = state ^ (state << 17u64)
+			outBuf[i] = (state & 0xFFu64) as U8
+			i += 1
+		}
+		return DomainSyscallResp.OkVal(outBuf.Len())
+	}
+	if symId == PAL_CONSOLE_WRITE {
+		return match k.SysWrite(vfs.FD_STDOUT, inBuf) {
+			.Ok(n) => DomainSyscallResp.OkVal(n)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_CONSOLE_READ {
+		return match k.SysRead(vfs.FD_STDIN, outBuf) {
+			.Ok(n) => DomainSyscallResp.OkVal(n)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_ABORT {
+		return match k.Halt() {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	DomainSyscallResp.ErrStatus(LIN_PAL_ERR_UNSUPPORTED)
+}
+
+fun DispatchPalFs(
+	k: ^LinKernel,
+	symId: U16,
+	arg0: U64,
+	arg1: U64,
+	path: Slice[U8],
+	path2: Slice[U8],
+	inBuf: Slice[U8],
+	outBuf: Slice[U8],
+) -> DomainSyscallResp {
+	if symId == PAL_FS_OPEN {
+		return match k.SysOpen(path, arg0 as U32) {
+			.Ok(fd) => DomainSyscallResp.OkVal(fd as I64)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_FS_READ {
+		return match k.SysRead(arg0 as I32, outBuf) {
+			.Ok(n) => DomainSyscallResp.OkVal(n)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_FS_WRITE {
+		return match k.SysWrite(arg0 as I32, inBuf) {
+			.Ok(n) => DomainSyscallResp.OkVal(n)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_FS_CLOSE {
+		return match k.SysClose(arg0 as I32) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_FS_STAT {
+		return match k.vfs.Stat(path) {
+			.Ok(st) => DomainSyscallResp.OkVal(st.size as I64)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_FS_MKDIR {
+		return match k.vfs.Mkdir(var k.blkDev, path) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_FS_MKDIR_ALL {
+		return match k.SysMkdirAll(path) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_FS_UNLINK {
+		return match k.vfs.Unlink(var k.blkDev, path) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_FS_RENAME {
+		return match k.SysRename(path, path2) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_FS_READDIR {
+		let delim = if arg1 == 0u64 { 0u8 } else { arg1 as U8 }
+		return match k.SysReadDirPacked(path, delim, outBuf) {
+			.Ok(n) => DomainSyscallResp.OkVal(n)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_FS_SYNC {
+		return match k.SysSync() {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	DomainSyscallResp.ErrStatus(LIN_PAL_ERR_UNSUPPORTED)
+}
+
+fun DispatchPalProcThread(k: ^LinKernel, symId: U16, arg0: U64, arg1: U64, outBuf: Slice[U8]) -> DomainSyscallResp {
+	if symId == PAL_PROC_GETPID || symId == PAL_THREAD_CURRENT_ID {
+		return DomainSyscallResp.OkVal(k.CurrentTask() as I64)
+	}
+	if symId == PAL_PROC_SPAWN || symId == PAL_THREAD_SPAWN {
+		let prio = if arg0 == 0u64 { 1u8 } else { arg0 as U8 }
+		let slice = if arg1 == 0u64 { 5u32 } else { arg1 as U32 }
+		return match k.SpawnTask(prio, slice) {
+			.Ok(id) => DomainSyscallResp.OkVal(id as I64)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_PROC_KILL || symId == PAL_PROC_EXIT {
+		let tid = if symId == PAL_PROC_EXIT {
+			k.CurrentTask()
+		} else {
+			arg0 as I32
+		}
+		return match k.TerminateTask(tid) {
+			.Ok(_) => DomainSyscallResp.OkVal(0)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	if symId == PAL_PROC_GETCWD {
+		if outBuf.Len() < 1 {
+			return DomainSyscallResp.ErrStatus(LIN_PAL_ERR_RANGE)
+		}
+		outBuf[0] = b'/'
+		return DomainSyscallResp.OkVal(1)
+	}
+	if symId == PAL_THREAD_YIELD {
+		return match k.SysYield() {
+			.Ok(next) => DomainSyscallResp.OkVal(next as I64)
+			.Err(e) => DomainSyscallResp.ErrStatus(MapOsErrorToPalStatus(e))
+		}
+	}
+	DomainSyscallResp.ErrStatus(LIN_PAL_ERR_UNSUPPORTED)
+}

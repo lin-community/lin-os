@@ -5,28 +5,28 @@ version = 1
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
 requested = "version:^0.3.8"
-rev = "bf436ccde73006ebed00090c78f492d3356d4c3d"
+rev = "7e4cebec936793ce7bd23e50f97a315efac9f86a"
 pkg = "lin-community/bytes"
-version = "0.3.9"
+version = "0.3.10"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "fs_bare"
 git = "https://github.com/lin-community/fs-bare.git"
-requested = "version:^0.1.0"
-rev = "9a70d755bc6004b2fea3714854030fb832c47dcb"
+requested = "version:^0.2.0"
+rev = "ff91dbda715f843383a55a15184aaeff7ca10f7f"
 pkg = "lin-community/fs-bare"
-version = "0.1.2"
+version = "0.2.0"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["storage"]
 
 [[package]]
 name = "net_bare"
 git = "https://github.com/lin-community/net-bare.git"
-requested = "version:^0.1.0"
-rev = "1ebff4ace3cbb7e45d7f8a3e9f1728a867f9f4dd"
+requested = "version:^0.2.0"
+rev = "d89bd251330c729711be6856c8c9d13744815af3"
 pkg = "lin-community/net-bare"
-version = "0.1.2"
+version = "0.2.0"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes", "net_pkt"]
 
@@ -42,10 +42,10 @@ registry = "https://linlang-dev.github.io/packages"
 [[package]]
 name = "rtos"
 git = "https://github.com/lin-community/rtos.git"
-requested = "version:^0.1.0"
-rev = "4028085e24a9814eb99e343c3cf61020ec381331"
+requested = "version:^0.2.0"
+rev = "0f9b8db1e2fab683e840e0059a9763cc6110998f"
 pkg = "lin-community/rtos"
-version = "0.1.2"
+version = "0.2.0"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]

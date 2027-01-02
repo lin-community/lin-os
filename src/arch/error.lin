@@ -24,6 +24,10 @@ pub enum OsErrorKind {
 	Halted
 	BufferTooSmall
 	PathTraversal
+	InvalidUserPtr
+	WxViolation
+	CapRevoked
+	CapDenied
 }
 
 def OsErrorKind: Eq, ToString {
@@ -50,6 +54,10 @@ def OsErrorKind: Eq, ToString {
 			.Halted => 18u8
 			.BufferTooSmall => 19u8
 			.PathTraversal => 20u8
+			.InvalidUserPtr => 21u8
+			.WxViolation => 22u8
+			.CapRevoked => 23u8
+			.CapDenied => 24u8
 		}
 	}
 
@@ -80,6 +88,10 @@ def OsErrorKind: Eq, ToString {
 			.Halted => "halted"
 			.BufferTooSmall => "buffer_too_small"
 			.PathTraversal => "path_traversal"
+			.InvalidUserPtr => "invalid_user_ptr"
+			.WxViolation => "wx_violation"
+			.CapRevoked => "cap_revoked"
+			.CapDenied => "cap_denied"
 		}
 	}
 }

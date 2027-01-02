@@ -55,10 +55,22 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
+
+      - name: Bare-metal 4-arch check
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in x86_64-none aarch64-none riscv64-none loongarch64-none; do
+            lin check --bare --target "$target" --deny-warnings .
+          done
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run optimized tests (--opt speed)
+        run: lin test --no-cache --opt speed -v .
 
       - name: Race tests
         if: runner.os == 'Linux'

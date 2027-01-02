@@ -2,91 +2,65 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin zero-GC microkernel OS and unikernel skeleton built with a strictly acyclic layered DAG architecture (`0` import cycles). Composes `fs-bare` (COW block filesystem), `net-bare` (bare-metal TCP/IP stack), and `rtos` (deterministic O(1) priority scheduler) with zero duplicated FS, networking, or scheduling logic. Requires Lin `>=0.22.0`.
+Pure-Lin zero-GC microkernel OS and unikernel skeleton built with a strictly acyclic 6-layer DAG architecture (`0` import cycles, `0` `unsafe`). Composes `fs-bare@^0.2.0` (COW block filesystem), `net-bare@^0.2.0` (bare-metal TCP/IP stack), and `rtos@^0.2.0` (deterministic O(1) priority scheduler) with zero duplicated FS, networking, or scheduling logic. Requires Lin `>=0.22.0`.
 
-> **Verification Scope Note**: All kernel subsystems—boot descriptors, 4-level/Sv39 MMU page tables, slab/bump/frame allocators, VirtIO/RAM/Loopback drivers, VFS mounting `fs-bare`, `net-bare` loopback networking, `rtos` scheduling, syscalls, and interactive shell—are verified end-to-end offline on host/native and compile cleanly (`0` warnings) across `--bare`, `aarch64-none --bare`, `riscv64-none --bare`, `wasm32-wasi`, `x86_64-linux`, and `aarch64-linux`. Real QEMU firmware/hardware boot image verification is scheduled for Phase B Gate 7.
+> **Verification Scope Note**: All 6 kernel layers—4-arch boot/trap/MMU/SMP descriptors, dynamic frame/page-table/slab/uaccess memory management, capability handles, HAL traits & `ShmRing`, VFS mounting `fs-bare@0.2.0` + long-path `TmpFs`, `net-bare@0.2.0` networking, `rtos@0.2.0` scheduling, domain-grouped syscalls (`0x00xx..0x60xx`), PAL-47 contract shell, and L0 rescue shell—are verified end-to-end offline on native (`default`, `--opt speed`, `--race`) and compile cleanly (`0` warnings) across all 4 bare-metal targets (`x86_64-none`, `aarch64-none`, `riscv64-none`, `loongarch64-none`).
 
-## Layered Acyclic DAG Architecture (`0` Import Cycles)
+## Layered Acyclic 6-Layer DAG Architecture (`0` Import Cycles, `0` `unsafe`)
 
 ```text
-Layer 5 (facade):   lin_os           (src/lin_os.lin)
+Facade:             lin_os           (src/lin_os.lin)
                       │
-Layer 4 (kernel):   lin_os.kernel    (src/kernel/{syscall,shell,kernel}.lin)
-                      │               └─ reuses rtos.Kernel, net_bare.NetStack
-Layer 3 (vfs):      lin_os.vfs       (src/vfs/{path,fd,vfs}.lin)
-                      │               └─ mounts fs_bare.FsBare at /
-Layer 2 (drivers):  lin_os.drivers   (src/drivers/{uart,blk,nic}.lin)
+Layer 5 (kernel):   lin_os.kernel    (src/kernel/{syscall,pal,shell,kernel_shell,kernel_sys,kernel}.lin)
+                      │               └─ domain syscalls 0x00xx..0x60xx, PAL-47, L0 shell, rtos + net_bare
+Layer 4 (vfs):      lin_os.vfs       (src/vfs/{path,fd,tmpfs,vfs}.lin)
+                      │               └─ mounts fs_bare@0.2.0 at / + long-path TmpFs
+Layer 3 (drivers):  lin_os.drivers   (src/drivers/{uart,blk,nic}.lin)
                       │               └─ implements fs_bare.BlockDevice, net_bare.NetDevice
-Layer 1 (mm):       lin_os.mm        (src/mm/{frame,pagetable,slab}.lin)
+Layer 2 (cap/hal):  lin_os.cap       (src/cap/handle.lin)
+                    lin_os.hal       (src/hal/{traits,shm_ring}.lin)
                       │
-Layer 0 (leaf):     lin_os.arch      (src/arch/{error,boot,trap}.lin)
+Layer 1 (mm):       lin_os.mm        (src/mm/{frame,pagetable,slab,uaccess}.lin)
+                      │
+Layer 0 (arch):     lin_os.arch      (src/arch/{error,boot,trap,mmu,smp}.lin)
 ```
 
-- **100% `@file:NoGC` Kernel Core**: Every non-test module across all 6 layers is annotated `@file:NoGC` with zero heap allocations and zero external FFI or native library dependencies.
+- **100% `@file:NoGC`, `0` `unsafe` Kernel Core**: Every non-test module across all 6 layers is annotated `@file:NoGC` with zero heap allocations, zero `unsafe`, and zero external FFI dependencies.
 - **Strict Reuse (Zero Duplication)**:
-  - Storage: mounts `lin-community/fs-bare` (`FsBare`) over `RamBlockDevice` / `VirtioBlkDriver` / `KernelBlockDevice` implementing `fs_bare.BlockDevice`.
-  - Networking: attaches `lin-community/net-bare` (`NetStack`) over `LoopbackNicDriver` / `VirtioNetDriver` / `KernelNetDevice` implementing `net_bare.NetDevice`.
-  - Scheduling: runs `lin-community/rtos` (`rtos.Kernel`) via `KernelIrqController` (`rtos.IrqController`), `KernelSystemClock` (`rtos.SystemClock`), and `KernelContextHook` (`rtos.ContextHook`).
+  - Storage: mounts `lin-community/fs-bare@^0.2.0` (`Rename`, `Sync`, `MkdirAll`, `ReadDirPacked`, `ProbeDir`) over `KernelBlockDevice`.
+  - Networking: attaches `lin-community/net-bare@^0.2.0` (`NetStack`) over `KernelNetDevice`.
+  - Scheduling: runs `lin-community/rtos@^0.2.0` (`rtos.Kernel`) via `KernelIrqController`, `KernelSystemClock`, and `KernelContextHook`.
 
 ## Subsystems
 
-- **`lin_os.arch`**: UEFI / Multiboot2 / DeviceTree `BootInfo` validator (non-overlapping memory map, framebuffer, UART serial descriptor) and 64-vector `TrapTable` abstracting x86_64 IDT, AArch64 `VBAR_EL1`, and RISC-V `stvec`.
+- **`lin_os.arch`**: 4-arch (`X86_64`, `Aarch64`, `Riscv64`, `LoongArch64`) `BootInfo` (up to 64 mmap regions, 512 B cmdline, ACPI/FDT/GOP, OTA A/B rollback slots), hardware-neutral `MmuFlags` + `IommuDomain`, SMP `CpuLocal`/`IrqSpinLock`/`SmpTopology`, and 64-vector `TrapTable`.
 - **`lin_os.mm`**:
-  - `FrameAllocator`: 4 KiB physical frame bitmap allocator (`FromBootInfo`, contiguous allocation, double-free & alignment checks).
-  - `PageTable`: Hardware-accurate 9-bit VPN radix walker supporting both **4-level 48-bit** (x86_64/AArch64) and **Sv39 39-bit** (RISC-V) paging with R/W/X/U permissions, default W^X enforcement, non-present guard pages (`GuardPageFault`), `ProtectPage`, `UnmapPage`, and TLB flush tracking.
-  - `BumpAllocator` & `KernelSlab`: Bounded early-boot bump arena (4 KiB) and 2-class slab allocator (64 B + 256 B) with zero-on-free and double-free detection.
-- **`lin_os.drivers`**: `UartConsole` TX/RX ring buffer, `RamBlockDevice` & `VirtioBlkDriver` (`fs_bare.BlockDevice`), and `LoopbackNicDriver` & `VirtioNetDriver` (`net_bare.NetDevice`, 12-byte `virtio_net_hdr_v1` framing).
-- **`lin_os.vfs`**: Strict path normalization (`NormalizePath` rejecting relative paths, `..` traversal, backslashes, and control bytes), capability-checked `FdTable` (pre-opened FDs `0`/`1`/`2` on `/dev/console`), and `VfsRouter` uniting `fs-bare` rootfs (`/`) with `/dev/console`, `/dev/null`, `/proc/uptime`, and `/proc/meminfo`.
-- **`lin_os.kernel`**: 6-stage deterministic `LinKernel.Boot`, unified syscall dispatcher (`SysRead`, `SysWrite`, `SysOpen`, `SysClose`, `SysYield`, `SysNetSend`, `SysNetRecv`, `SysGetPid`, `SysUptime`, `SysMkdir`, `SysUnlink`), and zero-GC interactive shell (`uname`, `mem`, `ls`, `cat`, `write`, `netstat`, `ps`, `halt`, `help`).
+  - `FrameAllocator`: dynamic coalescing extent allocator (no 16 MiB cap, runtime `AddManagedRegion`, fail-closed OOM).
+  - `PageTable` & `PtNodePool`: compact 4-level / Sv39 radix mapper (64 inline nodes + 256 external pool nodes), default W^X enforcement, guard pages, `MapPageMmu`, `ProtectPage`, `UnmapPage`, and TLB flush tracking.
+  - `BumpAllocator`, `KernelSlab`, & `DynamicSlab`: dynamic frame-backed 4-class slab (`64 B` / `256 B` / `1024 B` / `4096 B`) with `ReclaimEmptyPages` and fail-closed OOM.
+  - `ValidateUserRange`, `CopyFromUser`, `CopyToUser`: atomic fail-closed user/kernel copy guards rejecting null, kernel-half, wraparound, unmapped, guard, and RO-write faults.
+- **`lin_os.cap` & `lin_os.hal`**: per-process `HandleTable` (`R|W|X|GRANT|REVOKE`, monotonic grant attenuation, cascading revocation, exit `CloseAllForOwner`), HAL traits (`BlockDevice`, `NetDevice`, `VfsOps`, `DisplaySurface`, `MemoryDisplaySurface`), and framed SPSC `ShmRing`.
+- **`lin_os.drivers` & `lin_os.vfs`**: `UartConsole`, RAM/VirtIO block & NIC drivers, capability-checked `FdTable`, `VfsRouter` wired to `fs-bare@0.2.0`, and long-path (`512 B`) quota-enforced `TmpFs`.
+- **`lin_os.kernel`**: 6-stage `LinKernel.Boot`, domain-grouped v2.0 syscalls (`0x00xx` Mem, `0x10xx` VFS, `0x20xx` Proc/Thread, `0x30xx` Net, `0x40xx` IPC/Cap, `0x50xx` Dev/IRQ/DMA, `0x60xx` Gfx, `SYSCALL_ABI_VERSION`), 47-symbol `PAL-47` contract shell (`Tier 0: 10 + FS: 11 + Proc: 9 + Threads: 7 + Net: 10`), and L0 rescue shell (`uname`, `mem`, `mm`, `ls`, `cat`, `write`, `netstat`, `ps`, `irq`, `bus`, `dmesg`, `halt`, `help`).
 
 ## Usage
 
 ```toml
 [dependencies]
-lin_os = { pkg = "lin-community/lin-os", version = "^0.1.0" }
-fs_bare = { pkg = "lin-community/fs-bare", version = "^0.1.0" }
-net_bare = { pkg = "lin-community/net-bare", version = "^0.1.0" }
-rtos = { pkg = "lin-community/rtos", version = "^0.1.0" }
+lin_os = { pkg = "lin-community/lin-os", version = "^0.2.0" }
+fs_bare = { pkg = "lin-community/fs-bare", version = "^0.2.0" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.2.0" }
+rtos = { pkg = "lin-community/rtos", version = "^0.2.0" }
 ```
-
-```lin
-import lin_os
-import net_bare
-
-fun RunMicrokernel() -> Unit ! lin_os.OsError {
-	var blk = lin_os.KernelBlockDevice.NewRam()
-	let cfg = lin_os.KernelConfig.Default(.Aarch64, 0x4000_0000u64, 512u64 * 1024u64)
-	let nic = lin_os.KernelNetDevice.NewLoopback(cfg.netConfig.mac, net_bare.DEFAULT_MTU, true)
-	var k = try lin_os.LinKernel.Boot(cfg, var blk, nic)
-	let out: Array[U8, 256] = Array.Zero()
-	_ = try k.ExecShell(b"uname", out.AsSlice())
-	_ = try k.ExecShell(b"write /hello.txt hello lin-os", out.AsSlice())
-	_ = try k.ExecShell(b"cat /hello.txt", out.AsSlice())
-	try k.Halt()
-	.Ok(.())
-}
-```
-
-## Benchmarks
-
-Measured with `lin bench --samples 3 --time 150ms .` on `aarch64-macos` (`lin 0.22.0-dev`):
-
-| Benchmark | Median | Mean | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: |
-| `BenchOsPageTableMapTranslateUnmap` | `12.0 us` | `12.1 us` | `0 B` | `0` |
-| `BenchOsSyscallDispatch` | `22.5 us` | `29.5 us` | `0 B` | `0` |
-| `BenchOsVfsReadWrite` | `337.1 us` | `345.4 us` | `0 B` | `0` |
 
 ## Cross-Target Verification
 
-Passes `lin check --deny-warnings` (`0` warnings) across all 7 targets:
-- `--bare`
+Passes `lin check --deny-warnings` (`0` warnings) across all 4 bare-metal architectures plus host tests (`--opt speed` and `--race`):
+- `--bare --target x86_64-none`
 - `--bare --target aarch64-none`
 - `--bare --target riscv64-none`
-- `--target wasm32-wasi`
+- `--bare --target loongarch64-none`
 - `native --include-tests`
-- `--target x86_64-linux`
-- `--target aarch64-linux`
 
 ## License
 

@@ -1,0 +1,146 @@
+//! Bounds-checked user/kernel copy primitives (`ValidateUserRange`, `CopyFromUser`, `CopyToUser`)
+//! enforcing null-page, canonical user-half, wraparound overflow, guard-page, and page-table
+//! permission checks with atomic fail-closed semantics (`0` unsafe, `@file:NoGC`, Layer 1).
+@file:NoGC
+
+import lin_os.arch
+
+/// Lowest permitted user virtual address (null guard page `[0x0000, 0x1000)` is always forbidden).
+pub const USER_ADDR_MIN: U64 = 0x0000_0000_0000_1000u64
+
+/// Exclusive upper bound of user virtual space in 4-level 48-bit paging.
+pub const USER_ADDR_MAX_48: U64 = 0x0000_8000_0000_0000u64
+
+/// Exclusive upper bound of user virtual space in RISC-V Sv39 39-bit paging.
+pub const USER_ADDR_MAX_SV39: U64 = 0x0000_0040_0000_0000u64
+
+/// Returns the exclusive user-space upper limit for `mode`.
+pub fun UserAddrLimit(mode: PageTableMode) -> U64 {
+	match mode {
+		.FourLevel => USER_ADDR_MAX_48
+		.Sv39 => USER_ADDR_MAX_SV39
+	}
+}
+
+/// Validates that the entire user range `[userPtr, userPtr + len)` lies in user address space
+/// (non-null, non-kernel, no wraparound) and that every 4 KiB page spanned permits `access`
+/// from user privilege (`fromUser = true`) in `pt`.
+pub fun ValidateUserRange(pt: PageTable, userPtr: U64, len: I64, access: AccessKind) -> Unit ! arch.OsError {
+	if len < 0 {
+		return .Err(arch.NewOsError(.InvalidInput, "lin-os.mm: negative user buffer length"))
+	}
+	if len == 0 {
+		return .Ok(.())
+	}
+	let limit = UserAddrLimit(pt.Mode())
+	let byteLen = len as U64
+	if userPtr < USER_ADDR_MIN || userPtr >= limit {
+		return .Err(arch.NewOsError(.InvalidUserPtr, "lin-os.mm: user pointer outside user address space"))
+	}
+	if byteLen > limit - userPtr {
+		return .Err(arch.NewOsError(.InvalidUserPtr, "lin-os.mm: user buffer crosses kernel boundary or wraps"))
+	}
+	let endAddr = userPtr + byteLen
+	var cur = userPtr & ~(PAGE_SIZE - 1u64)
+	for cur < endAddr {
+		_ = try pt.CheckAccess(cur, access, true)
+		if cur > limit - PAGE_SIZE {
+			break
+		}
+		cur += PAGE_SIZE
+	}
+	.Ok(.())
+}
+
+/// Safely copies `dst.Len()` bytes from user virtual address `userPtr` (backed by physical memory
+/// window `[physBackingBase, physBackingBase + physBacking.Len())`) into kernel slice `dst`.
+/// Fails closed before copying if any spanned page is invalid, unmapped, guarded, or unreadable.
+pub fun CopyFromUser(
+	pt: PageTable,
+	userPtr: U64,
+	physBackingBase: U64,
+	physBacking: Slice[U8],
+	dst: Slice[U8],
+) -> I64 ! arch.OsError {
+	let n = dst.Len()
+	if n == 0 {
+		return .Ok(0)
+	}
+	try ValidateUserRange(pt, userPtr, n, .Read)
+	let backingLen = physBacking.Len() as U64
+	var copied: I64 = 0
+	for copied < n {
+		let va = userPtr + copied as U64
+		let pageOff = (va & PAGE_SIZE - 1u64) as I64
+		let pageRemain = PAGE_SIZE as I64 - pageOff
+		let chunk = if n - copied < pageRemain {
+			n - copied
+		} else {
+			pageRemain
+		}
+		let pa = try pt.CheckAccess(va, .Read, true)
+		if pa < physBackingBase || pa - physBackingBase > backingLen ||
+				chunk as U64 > backingLen - (pa - physBackingBase) {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: translated physical address outside backing window"))
+		}
+		let physOff = (pa - physBackingBase) as I64
+		try arch.CopyBytes(dst, copied, physBacking, physOff, chunk)
+		copied += chunk
+	}
+	.Ok(copied)
+}
+
+/// Safely copies `src.Len()` bytes from kernel slice `src` into user virtual address `userPtr`
+/// (backed by physical memory window `[physBackingBase, physBackingBase + physBacking.Len())`).
+/// Validates ALL destination pages and backing bounds BEFORE mutating any byte (atomic fail-closed).
+pub fun CopyToUser(
+	pt: PageTable,
+	userPtr: U64,
+	physBackingBase: U64,
+	physBacking: Slice[U8],
+	src: Slice[U8],
+) -> I64 ! arch.OsError {
+	let n = src.Len()
+	if n == 0 {
+		return .Ok(0)
+	}
+	try ValidateUserRange(pt, userPtr, n, .Write)
+	let backingLen = physBacking.Len() as U64
+
+	// Pass 1: verify every translated physical chunk lies within physBacking (atomic fail-closed).
+	var checked: I64 = 0
+	for checked < n {
+		let va = userPtr + checked as U64
+		let pageOff = (va & PAGE_SIZE - 1u64) as I64
+		let pageRemain = PAGE_SIZE as I64 - pageOff
+		let chunk = if n - checked < pageRemain {
+			n - checked
+		} else {
+			pageRemain
+		}
+		let pa = try pt.CheckAccess(va, .Write, true)
+		if pa < physBackingBase || pa - physBackingBase > backingLen ||
+				chunk as U64 > backingLen - (pa - physBackingBase) {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: translated physical address outside backing window"))
+		}
+		checked += chunk
+	}
+
+	// Pass 2: perform verified copy.
+	var copied: I64 = 0
+	for copied < n {
+		let va = userPtr + copied as U64
+		let pageOff = (va & PAGE_SIZE - 1u64) as I64
+		let pageRemain = PAGE_SIZE as I64 - pageOff
+		let chunk = if n - copied < pageRemain {
+			n - copied
+		} else {
+			pageRemain
+		}
+		let pa = try pt.CheckAccess(va, .Write, true)
+		let physOff = (pa - physBackingBase) as I64
+		try arch.CopyBytes(physBacking, physOff, src, copied, chunk)
+		copied += chunk
+	}
+	.Ok(copied)
+}

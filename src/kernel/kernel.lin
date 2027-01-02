@@ -11,11 +11,16 @@
 
 import fs_bare
 import lin_os.arch
+import lin_os.cap
 import lin_os.drivers
+import lin_os.hal
 import lin_os.mm
 import lin_os.vfs
 import net_bare
 import rtos
+
+/// Maximum bytes retained in the kernel `dmesg` ring log buffer.
+pub const DMESG_BUF_CAP: I64 = 512
 
 /// Lifecycle state of a `LinKernel` instance.
 pub enum KernelState {
@@ -94,6 +99,11 @@ pub struct LinKernel {
 	pub pageTable: mm.PageTable
 	pub bump: mm.BumpAllocator
 	pub slab: mm.KernelSlab
+	pub dynSlab: mm.DynamicSlab
+	pub handles: cap.HandleTable
+	pub cpu: arch.CpuLocal
+	pub shmRing: hal.ShmRing
+	pub display: hal.MemoryDisplaySurface
 	pub console: drivers.UartConsole
 	pub blkDev: drivers.KernelBlockDevice
 	pub netDev: drivers.KernelNetDevice
@@ -107,6 +117,8 @@ pub struct LinKernel {
 	pub initTaskId: I32
 	pub idleTaskId: I32
 	pub syscallStats: SyscallStats
+	dmesgLen: I64
+	dmesgBuf: Array[U8, 512]
 }
 
 def LinKernel {
@@ -142,6 +154,11 @@ def LinKernel {
 
 		let bump = mm.BumpAllocator.New()
 		let slab = mm.KernelSlab.New()
+		let dynSlab = try mm.DynamicSlab.New(mm.MAX_DYNAMIC_SLAB_PAGES)
+		let handles = cap.HandleTable.New()
+		let cpu = arch.CpuLocal.BootCpu()
+		let shmRing = hal.ShmRing.New()
+		let display = hal.MemoryDisplaySurface.New()
 
 		// Stage 3: UART console init.
 		var console = drivers.UartConsole.New(config.bootInfo.serial)
@@ -183,7 +200,7 @@ def LinKernel {
 		}
 
 		_ = console.WriteLine(b"lin-os boot complete.")
-		.Ok(LinKernel{
+		var k = LinKernel{
 			state: .Running
 			bootStagesCompleted: 6
 			bootInfo: config.bootInfo
@@ -191,6 +208,11 @@ def LinKernel {
 			pageTable: pt
 			bump: bump
 			slab: slab
+			dynSlab: dynSlab
+			handles: handles
+			cpu: cpu
+			shmRing: shmRing
+			display: display
 			console: console
 			blkDev: blkDev
 			netDev: netDev
@@ -204,7 +226,11 @@ def LinKernel {
 			initTaskId: initId
 			idleTaskId: idleId
 			syscallStats: SyscallStats.Zero()
-		})
+			dmesgLen: 0
+			dmesgBuf: Array.Zero()
+		}
+		k.LogDmesg(b"[0] lin-os 0.2.0 boot complete (6-layer DAG, PAL-47 ready)\n")
+		.Ok(k)
 	}
 
 	fun EnsureRunning(self) -> Unit ! arch.OsError {
@@ -255,9 +281,10 @@ def LinKernel {
 		.Ok(self.sched.Schedule(var self.irq, var self.ctxHook))
 	}
 
-	/// Terminates a task inside `rtos.Kernel`.
+	/// Terminates a task inside `rtos.Kernel` and cleans up all capability handles owned by `taskId`.
 	pub fun TerminateTask(var self, taskId: I32) -> Unit ! arch.OsError {
 		try self.EnsureRunning()
+		_ = self.handles.CloseAllForOwner(taskId)
 		match self.sched.TerminateTask(taskId, var self.irq, var self.ctxHook) {
 			.Ok(_) => .Ok(.())
 			.Err(e) => .Err(MapRtosError(e))
@@ -458,70 +485,70 @@ def LinKernel {
 		dstIp: Array[U8, 4],
 		dstPort: U16,
 	) -> SyscallResult ! arch.OsError {
-		match num {
-			.SysRead => {
-				let n = try self.SysRead(fd, outBuf)
-				.Ok(SyscallResult.Value(n))
-			}
-			.SysWrite => {
-				let n = try self.SysWrite(fd, inBuf)
-				.Ok(SyscallResult.Value(n))
-			}
-			.SysOpen => {
-				let newFd = try self.SysOpen(path, flags)
-				.Ok(SyscallResult.Value(newFd as I64))
-			}
-			.SysClose => {
-				try self.SysClose(fd)
-				.Ok(SyscallResult.Value(0))
-			}
-			.SysYield => {
-				let next = try self.SysYield()
-				.Ok(SyscallResult.Value(next as I64))
-			}
-			.SysNetSend => {
-				let n = try self.SysNetSend(dstIp, dstPort, inBuf)
-				.Ok(SyscallResult.Value(n))
-			}
-			.SysNetRecv => {
-				let res = try self.SysNetRecv(outBuf)
-				.Ok(SyscallResult{
-					value: if res.received { res.len } else { 0 }
-					srcIp: res.srcIp
-					srcPort: res.srcPort
-				})
-			}
-			.SysGetPid => {
-				try self.EnsureRunning()
-				self.RecordSyscallTrap()
-				self.syscallStats.total += 1u64
-				self.syscallStats.misc += 1u64
-				.Ok(SyscallResult.Value(self.sched.CurrentTask() as I64))
-			}
-			.SysUptime => {
-				try self.EnsureRunning()
-				self.RecordSyscallTrap()
-				self.syscallStats.total += 1u64
-				self.syscallStats.misc += 1u64
-				.Ok(SyscallResult.Value(self.clock.nowTicks as I64))
-			}
-			.SysMkdir => {
-				try self.EnsureRunning()
-				self.RecordSyscallTrap()
-				self.syscallStats.total += 1u64
-				self.syscallStats.misc += 1u64
-				try self.vfs.Mkdir(var self.blkDev, path)
-				.Ok(SyscallResult.Value(0))
-			}
-			.SysUnlink => {
-				try self.EnsureRunning()
-				self.RecordSyscallTrap()
-				self.syscallStats.total += 1u64
-				self.syscallStats.misc += 1u64
-				try self.vfs.Unlink(var self.blkDev, path)
-				.Ok(SyscallResult.Value(0))
-			}
-		}
+		ExecLegacySyscall(self, num, fd, flags, path, inBuf, outBuf, dstIp, dstPort)
+	}
+
+	/// Dispatches a domain-grouped v2.0 syscall (`0x00xx..0x60xx`), returning `LIN_PAL_ERR_UNSUPPORTED`
+	/// on unknown opcodes.
+	pub fun DispatchDomainSyscall(
+		var self,
+		req: DomainSyscallReq,
+		path: Slice[U8],
+		path2: Slice[U8],
+		inBuf: Slice[U8],
+		outBuf: Slice[U8],
+	) -> DomainSyscallResp {
+		ExecDomainSyscall(self, req, path, path2, inBuf, outBuf)
+	}
+
+	/// Dispatches a PAL-47 contract symbol (`0..46`) against this kernel instance.
+	pub fun CallPal(
+		var self,
+		symId: U16,
+		arg0: U64,
+		arg1: U64,
+		path: Slice[U8],
+		path2: Slice[U8],
+		inBuf: Slice[U8],
+		outBuf: Slice[U8],
+	) -> DomainSyscallResp {
+		DispatchPalCall(self, symId, arg0, arg1, path, path2, inBuf, outBuf)
+	}
+
+	/// Syscall: creates nested directory path via `fs-bare@0.2.0` `MkdirAll`.
+	pub fun SysMkdirAll(var self, path: Slice[U8]) -> Unit ! arch.OsError {
+		try self.EnsureRunning()
+		self.RecordSyscallTrap()
+		self.syscallStats.total += 1u64
+		self.syscallStats.misc += 1u64
+		self.vfs.MkdirAll(var self.blkDev, path)
+	}
+
+	/// Syscall: atomically renames a file or directory via `fs-bare@0.2.0` `Rename`.
+	pub fun SysRename(var self, oldPath: Slice[U8], newPath: Slice[U8]) -> Unit ! arch.OsError {
+		try self.EnsureRunning()
+		self.RecordSyscallTrap()
+		self.syscallStats.total += 1u64
+		self.syscallStats.misc += 1u64
+		self.vfs.Rename(var self.blkDev, oldPath, newPath)
+	}
+
+	/// Syscall: flushes rootfs durability barrier via `fs-bare@0.2.0` `Sync`.
+	pub fun SysSync(var self) -> Unit ! arch.OsError {
+		try self.EnsureRunning()
+		self.RecordSyscallTrap()
+		self.syscallStats.total += 1u64
+		self.syscallStats.misc += 1u64
+		self.vfs.Sync(var self.blkDev)
+	}
+
+	/// Syscall: serializes directory entries using the `lin_pal_fs_readdir` probe/fill contract.
+	pub fun SysReadDirPacked(var self, path: Slice[U8], delimiter: U8, dst: Slice[U8]) -> I64 ! arch.OsError {
+		try self.EnsureRunning()
+		self.RecordSyscallTrap()
+		self.syscallStats.total += 1u64
+		self.syscallStats.misc += 1u64
+		self.vfs.ReadDirPacked(path, delimiter, dst)
 	}
 
 	/// Executes an interactive shell command (`uname`, `mem`, `ls`, `cat`, `write`, `netstat`, `ps`, `halt`, `help`),

@@ -2,91 +2,65 @@
 
 [English](README.md) | 简体中文
 
-采用严格无环分层 DAG 架构（零循环导入）的纯 Lin 零 GC 微内核操作系统与 Unikernel 骨架。直接复用 `fs-bare`（COW 块文件系统）、`net-bare`（裸机 TCP/IP 协议栈）与 `rtos`（确定性 O(1) 优先级调度器），零重复实现文件系统、网络协议栈或任务调度器。要求 Lin `>=0.22.0`。
+采用严格无环 6 层 DAG 架构（零循环导入、零 `unsafe`）的纯 Lin 零 GC 微内核操作系统与 Unikernel 骨架。直接复用 `fs-bare@^0.2.0`（COW 块文件系统）、`net-bare@^0.2.0`（裸机 TCP/IP 协议栈）与 `rtos@^0.2.0`（确定性 O(1) 优先级调度器），零重复实现文件系统、网络协议栈或任务调度器。要求 Lin `>=0.22.0`。
 
-> **验证范围说明**：全部内核子系统——引导信息描述符、4 级/Sv39 虚拟页表、物理帧/Slab/Bump 分配器、VirtIO/RAM/Loopback 驱动、挂载 `fs-bare` 的 VFS、`net-bare` 环回网络、`rtos` 调度器、系统调用与交互式 Shell——均已通过离线端到端全链路测试，并以 `0` 警告通过 `--bare`、`aarch64-none --bare`、`riscv64-none --bare`、`wasm32-wasi`、`x86_64-linux`、`aarch64-linux` 与宿主测试检查。真实 QEMU 固件/硬件引导镜像验证计划在 Phase B Gate 7 完成。
+> **验证范围说明**：全部 6 层内核子系统——4 架构引导/陷阱/MMU/SMP 抽象、动态物理帧/可扩展页表/动态 Slab/用户态安全拷贝、能力句柄表、HAL 与 `ShmRing`、挂载 `fs-bare@0.2.0` 与长路径 `TmpFs` 的 VFS、`net-bare@0.2.0` 协议栈、`rtos@0.2.0` 调度器、分域系统调用（`0x00xx..0x60xx`）、PAL-47 契约外壳与 L0 急救 Shell——均已通过本地端到端与故障注入测试（默认、`--opt speed`、`--race`），并以 `0` 警告通过全部 4 架构裸机检查（`x86_64-none`、`aarch64-none`、`riscv64-none`、`loongarch64-none`）。
 
-## 分层无环 DAG 架构（零循环导入）
+## 严格分层无环 6 层 DAG 架构（零循环导入、零 `unsafe`）
 
 ```text
-Layer 5 (门面层):   lin_os           (src/lin_os.lin)
+门面层:             lin_os           (src/lin_os.lin)
                       │
-Layer 4 (内核层):   lin_os.kernel    (src/kernel/{syscall,shell,kernel}.lin)
-                      │               └─ 直接复用 rtos.Kernel 与 net_bare.NetStack
-Layer 3 (VFS 层):   lin_os.vfs       (src/vfs/{path,fd,vfs}.lin)
-                      │               └─ 在 / 挂载 fs_bare.FsBare
-Layer 2 (驱动层):   lin_os.drivers   (src/drivers/{uart,blk,nic}.lin)
+Layer 5 (内核层):   lin_os.kernel    (src/kernel/{syscall,pal,shell,kernel_shell,kernel_sys,kernel}.lin)
+                      │               └─ 分域系统调用 0x00xx..0x60xx、PAL-47、L0 Shell、rtos 与 net_bare
+Layer 4 (VFS 层):   lin_os.vfs       (src/vfs/{path,fd,tmpfs,vfs}.lin)
+                      │               └─ 在 / 挂载 fs_bare@0.2.0 + 长路径 TmpFs
+Layer 3 (驱动层):   lin_os.drivers   (src/drivers/{uart,blk,nic}.lin)
                       │               └─ 直接实现 fs_bare.BlockDevice 与 net_bare.NetDevice
-Layer 1 (内存层):   lin_os.mm        (src/mm/{frame,pagetable,slab}.lin)
+Layer 2 (能力/HAL): lin_os.cap       (src/cap/handle.lin)
+                    lin_os.hal       (src/hal/{traits,shm_ring}.lin)
                       │
-Layer 0 (叶子层):   lin_os.arch      (src/arch/{error,boot,trap}.lin)
+Layer 1 (内存层):   lin_os.mm        (src/mm/{frame,pagetable,slab,uaccess}.lin)
+                      │
+Layer 0 (架构层):   lin_os.arch      (src/arch/{error,boot,trap,mmu,smp}.lin)
 ```
 
-- **100% `@file:NoGC` 内核核心**：全部 6 层非测试源码均启用 `@file:NoGC`，纯 Lin 零堆分配、零外部 FFI 与原生库依赖。
+- **100% `@file:NoGC`、零 `unsafe` 内核核心**：全部 6 层非测试源码均启用 `@file:NoGC`，零堆分配、零 `unsafe`、零外部 FFI 依赖。
 - **严格复用（零重复造轮子）**：
-  - 存储：基于 `RamBlockDevice` / `VirtioBlkDriver` / `KernelBlockDevice` 实现 `fs_bare.BlockDevice`，直接在根路径 `/` 挂载 `lin-community/fs-bare`。
-  - 网络：基于 `LoopbackNicDriver` / `VirtioNetDriver` / `KernelNetDevice` 实现 `net_bare.NetDevice`，直接驱动 `lin-community/net-bare`。
-  - 调度：通过 `KernelIrqController`（`rtos.IrqController`）、`KernelSystemClock`（`rtos.SystemClock`）与 `KernelContextHook`（`rtos.ContextHook`）直接运行 `lin-community/rtos`。
+  - 存储：在根路径 `/` 挂载 `lin-community/fs-bare@^0.2.0`（支持 `Rename`、`Sync`、`MkdirAll`、`ReadDirPacked`、`ProbeDir`）。
+  - 网络：直接驱动 `lin-community/net-bare@^0.2.0`（`NetStack`）。
+  - 调度：通过 `KernelIrqController`、`KernelSystemClock` 与 `KernelContextHook` 直接运行 `lin-community/rtos@^0.2.0`。
 
 ## 核心子系统
 
-- **`lin_os.arch`**：支持 UEFI / Multiboot2 / DeviceTree 的 `BootInfo` 校验器（防重叠物理内存映射、帧缓冲与 UART 串口描述符），以及抽象 x86_64 IDT、AArch64 `VBAR_EL1` 与 RISC-V `stvec` 的 64 向量 `TrapTable`。
+- **`lin_os.arch`**：支持 4 架构（`X86_64`、`Aarch64`、`Riscv64`、`LoongArch64`）的 `BootInfo`（64 条内存映射、512 B 命令行、ACPI/FDT/GOP、OTA A/B 回滚槽）、硬件无关 `MmuFlags` 与 `IommuDomain`、SMP `CpuLocal`/`IrqSpinLock`/`SmpTopology`，以及 64 向量 `TrapTable`。
 - **`lin_os.mm`**：
-  - `FrameAllocator`：4 KiB 物理页帧位图分配器（支持 `FromBootInfo` 自动保留内核镜像区、连续帧分配、重复释放与对齐检测）。
-  - `PageTable`：严格按 9 位 VPN 逐级寻址的虚拟页表映射器，同时支持 **4 级 48 位**（x86_64/AArch64）与 **Sv39 39 位**（RISC-V），具备 R/W/X/U 权限检查、默认 W^X 强制保护、非映射守卫页（`GuardPageFault`）、`ProtectPage`、`UnmapPage` 与 TLB 刷新计数。
-  - `BumpAllocator` 与 `KernelSlab`：有界早期启动 Bump 内存区（4 KiB）与两级 Slab 分配器（64 B + 256 B），支持释放清零与重复释放防护。
-- **`lin_os.drivers`**：`UartConsole` 串口收发环形缓冲、`RamBlockDevice` 与 `VirtioBlkDriver`（`fs_bare.BlockDevice`），以及 `LoopbackNicDriver` 与 `VirtioNetDriver`（`net_bare.NetDevice`，支持 12 字节 `virtio_net_hdr_v1` 帧头）。
-- **`lin_os.vfs`**：严格路径规范化（`NormalizePath` 拒绝相对路径、`..` 目录穿越、反斜杠与控制字符）、带能力权限控制的 `FdTable`（预打开指向 `/dev/console` 的标准 FD `0`/`1`/`2`），以及统一挂载 `fs-bare` 根文件系统（`/`）与 `/dev/console`、`/dev/null`、`/proc/uptime`、`/proc/meminfo` 的 `VfsRouter`。
-- **`lin_os.kernel`**：确定性 6 阶段 `LinKernel.Boot` 引导流程、统一系统调用分发器（`SysRead`、`SysWrite`、`SysOpen`、`SysClose`、`SysYield`、`SysNetSend`、`SysNetRecv`、`SysGetPid`、`SysUptime`、`SysMkdir`、`SysUnlink`），以及零 GC 交互式 Shell（`uname`、`mem`、`ls`、`cat`、`write`、`netstat`、`ps`、`halt`、`help`）。
+  - `FrameAllocator`：动态合并物理区间页帧分配器（突破 16 MiB 上限，支持 `AddManagedRegion` 运行时扩容与 fail-closed OOM）。
+  - `PageTable` 与 `PtNodePool`：紧凑 4 级 / Sv39 页表映射器（64 内联节点 + 256 外部扩展节点池）、默认 W^X 强制、守卫页、`MapPageMmu`、`ProtectPage`、`UnmapPage` 与 TLB 刷新计数。
+  - `BumpAllocator`、`KernelSlab` 与 `DynamicSlab`：基于物理帧动态扩容的 4 级 Slab（`64 B`/`256 B`/`1024 B`/`4096 B`），支持空页回收与 fail-closed OOM。
+  - `ValidateUserRange`、`CopyFromUser`、`CopyToUser`：原子 fail-closed 用户态访存边界保护，拦截空指针、内核态地址、回绕溢出、未映射/守卫页与只读写入。
+- **`lin_os.cap` 与 `lin_os.hal`**：进程级能力句柄表 `HandleTable`（`R|W|X|GRANT|REVOKE`、权限单调衰减授予、级联撤销与退出自动清理 `CloseAllForOwner`）、HAL 契约（`BlockDevice`、`NetDevice`、`VfsOps`、`DisplaySurface`、`MemoryDisplaySurface`）与定帧 SPSC 共享环 `ShmRing`。
+- **`lin_os.drivers` 与 `lin_os.vfs`**：`UartConsole`、RAM/VirtIO 块与网卡驱动、能力检查 `FdTable`、对接 `fs-bare@0.2.0` 的 `VfsRouter` 与支持 `512 B` 长路径与字节配额的 `TmpFs`。
+- **`lin_os.kernel`**：6 阶段 `LinKernel.Boot`、分域 v2.0 系统调用（`0x00xx` 内存、`0x10xx` VFS、`0x20xx` 进程/线程、`0x30xx` 网络、`0x40xx` IPC/能力、`0x50xx` 设备/IRQ/DMA、`0x60xx` 图形，`SYSCALL_ABI_VERSION`）、47 符号 `PAL-47` 契约外壳（`Tier 0: 10 + FS: 11 + Proc: 9 + Threads: 7 + Net: 10`）与 L0 急救 Shell（`uname`、`mem`、`mm`、`ls`、`cat`、`write`、`netstat`、`ps`、`irq`、`bus`、`dmesg`、`halt`、`help`）。
 
 ## 使用示例
 
 ```toml
 [dependencies]
-lin_os = { pkg = "lin-community/lin-os", version = "^0.1.0" }
-fs_bare = { pkg = "lin-community/fs-bare", version = "^0.1.0" }
-net_bare = { pkg = "lin-community/net-bare", version = "^0.1.0" }
-rtos = { pkg = "lin-community/rtos", version = "^0.1.0" }
+lin_os = { pkg = "lin-community/lin-os", version = "^0.2.0" }
+fs_bare = { pkg = "lin-community/fs-bare", version = "^0.2.0" }
+net_bare = { pkg = "lin-community/net-bare", version = "^0.2.0" }
+rtos = { pkg = "lin-community/rtos", version = "^0.2.0" }
 ```
-
-```lin
-import lin_os
-import net_bare
-
-fun RunMicrokernel() -> Unit ! lin_os.OsError {
-	var blk = lin_os.KernelBlockDevice.NewRam()
-	let cfg = lin_os.KernelConfig.Default(.Aarch64, 0x4000_0000u64, 512u64 * 1024u64)
-	let nic = lin_os.KernelNetDevice.NewLoopback(cfg.netConfig.mac, net_bare.DEFAULT_MTU, true)
-	var k = try lin_os.LinKernel.Boot(cfg, var blk, nic)
-	let out: Array[U8, 256] = Array.Zero()
-	_ = try k.ExecShell(b"uname", out.AsSlice())
-	_ = try k.ExecShell(b"write /hello.txt hello lin-os", out.AsSlice())
-	_ = try k.ExecShell(b"cat /hello.txt", out.AsSlice())
-	try k.Halt()
-	.Ok(.())
-}
-```
-
-## 基准测试
-
-在 `aarch64-macos`（`lin 0.22.0-dev`）下运行 `lin bench --samples 3 --time 150ms .` 实测结果：
-
-| Benchmark | 中位数 | 均值 | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: |
-| `BenchOsPageTableMapTranslateUnmap` | `12.0 us` | `12.1 us` | `0 B` | `0` |
-| `BenchOsSyscallDispatch` | `22.5 us` | `29.5 us` | `0 B` | `0` |
-| `BenchOsVfsReadWrite` | `337.1 us` | `345.4 us` | `0 B` | `0` |
 
 ## 跨目标验证
 
-以下全部 7 个目标均以 `0` 警告通过 `lin check --deny-warnings`：
-- `--bare`
+以下全部 4 个裸机目标与宿主测试（含 `--opt speed` 与 `--race`）均以 `0` 警告通过：
+- `--bare --target x86_64-none`
 - `--bare --target aarch64-none`
 - `--bare --target riscv64-none`
-- `--target wasm32-wasi`
+- `--bare --target loongarch64-none`
 - `native --include-tests`
-- `--target x86_64-linux`
-- `--target aarch64-linux`
 
 ## 许可证
 

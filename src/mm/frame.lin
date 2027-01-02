@@ -1,4 +1,8 @@
-//! Zero-GC physical 4 KiB frame bitmap allocator (`@file:NoGC`, Layer 1).
+//! Zero-GC dynamic coalescing physical 4 KiB frame extent allocator (`@file:NoGC`, Layer 1).
+//!
+//! Replaces the legacy 16 MiB (`4096` frames) static bitmap limit with a sorted coalescing
+//! free-extent table capable of managing gigabytes of contiguous or discontiguous physical RAM
+//! in fixed O(1) memory (`~2 KiB`), failing closed with `OsErrorKind.OutOfMemory` on exhaustion.
 @file:NoGC
 
 import lin_os.arch
@@ -9,68 +13,69 @@ pub const PAGE_SIZE: U64 = 4096u64
 /// Bit shift corresponding to `PAGE_SIZE` (`1 << 12 = 4096`).
 pub const PAGE_SHIFT: U64 = 12u64
 
-/// Maximum number of physical 4 KiB frames tracked by the static bitmap (4096 frames = 16 MiB).
+/// Legacy static frame constant retained for 0.1.x semver compatibility (`FrameAllocator` now scales dynamically past 16 MiB).
 pub const MAX_PHYS_FRAMES: I64 = 4096
 
-/// Number of 64-bit bitmap words (`4096 / 64 = 64`).
-const BITMAP_WORDS: I64 = 64
+/// Maximum distinct non-contiguous free frame extents tracked concurrently.
+pub const MAX_FREE_EXTENTS: I64 = 128
 
-/// Deterministic zero-GC physical frame bitmap allocator (`1` = allocated/reserved, `0` = free).
+struct PhysExtent {
+	startFrame: I64
+	frameCount: I64
+}
+
+/// Deterministic zero-GC coalescing physical frame allocator supporting arbitrary RAM sizes.
 pub struct FrameAllocator {
 	basePhysAddr: U64
 	totalFrames: I64
 	freeFrames: I64
-	nextHint: I64
-	bitmap: Array[U64, 64]
+	extentCount: I64
+	extents: Array[PhysExtent, 128]
 	pub allocCount: U64
 	pub freeCount: U64
 }
 
 def FrameAllocator {
-	/// Initializes a `FrameAllocator` managing `totalFrames` contiguous 4 KiB frames starting at `basePhysAddr`.
+	/// Initializes a `FrameAllocator` managing `totalFrames` contiguous 4 KiB frames starting at `basePhysAddr`
+	/// (no 16 MiB / 4096-frame cap; bounded only by 64-bit physical address space).
 	pub fun New(basePhysAddr: U64, totalFrames: I64) -> FrameAllocator ! arch.OsError {
 		if (basePhysAddr & PAGE_SIZE - 1u64) != 0u64 {
 			return .Err(arch.NewOsError(.AlignmentFault, "lin-os.mm: physical base address not 4 KiB aligned"))
 		}
-		if totalFrames <= 0 || totalFrames > MAX_PHYS_FRAMES {
-			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: frame count out of range [1, 4096]"))
+		if totalFrames <= 0 {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: frame count must be > 0"))
 		}
-		let totalBytes = totalFrames as U64 * PAGE_SIZE
-		if basePhysAddr > 0xFFFF_FFFF_FFFF_FFFFu64 - totalBytes {
+		let maxFrames = (0xFFFF_FFFF_FFFF_FFFFu64 - basePhysAddr) / PAGE_SIZE
+		if totalFrames as U64 > maxFrames {
 			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: physical address range overflow"))
 		}
-		var bm: Array[U64, 64] = Array.Zero()
-		// Mark frames beyond totalFrames as reserved so scans never leak past the end.
-		var i = totalFrames
-		for i < MAX_PHYS_FRAMES {
-			let w = i / 64
-			let b = (i % 64) as U64
-			bm[w] = bm[w] | (1u64 << b)
-			i += 1
-		}
+		var exts: Array[PhysExtent, 128] = Array.Zero()
+		exts[0] = PhysExtent{ startFrame: 0; frameCount: totalFrames }
 		.Ok(FrameAllocator{
 			basePhysAddr: basePhysAddr
 			totalFrames: totalFrames
 			freeFrames: totalFrames
-			nextHint: 0
-			bitmap: bm
+			extentCount: 1
+			extents: exts
 			allocCount: 0u64
 			freeCount: 0u64
 		})
 	}
 
-	/// Constructs a `FrameAllocator` from a validated `arch.BootInfo`, automatically marking
-	/// non-usable regions (such as `.KernelImage` and `.Reserved`) as allocated.
+	/// Constructs a `FrameAllocator` from a validated `arch.BootInfo`, spanning all usable
+	/// physical memory regions (primary + extended, no 16 MiB cap) and keeping non-usable
+	/// regions (`.KernelImage`, `.Reserved`, `.Mmio`) allocated.
 	pub fun FromBootInfo(boot: arch.BootInfo) -> FrameAllocator ! arch.OsError {
 		try boot.Validate()
 		let base = boot.LowestRamBase()
 		if (base & PAGE_SIZE - 1u64) != 0u64 {
 			return .Err(arch.NewOsError(.AlignmentFault, "lin-os.mm: boot RAM base not 4 KiB aligned"))
 		}
+		let regionCount = boot.RegionCount()
 		var maxEnd: U64 = base
 		var i: I64 = 0
-		for i < boot.memRegionCount {
-			let r = boot.memRegions[i]
+		for i < regionCount {
+			let r = boot.RegionAt(i)
 			if r.kind == .Usable || r.kind == .KernelImage {
 				let endAddr = r.baseAddr + r.length
 				if endAddr > maxEnd {
@@ -79,45 +84,31 @@ def FrameAllocator {
 			}
 			i += 1
 		}
-		let spanBytes = maxEnd - base
-		var frames = (spanBytes / PAGE_SIZE) as I64
-		if frames > MAX_PHYS_FRAMES {
-			frames = MAX_PHYS_FRAMES
-		}
+		let frames = ((maxEnd - base) / PAGE_SIZE) as I64
 		if frames <= 0 {
 			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: boot RAM smaller than one 4 KiB frame"))
 		}
-		var fa = try FrameAllocator.New(base, frames)
-		// Start with all frames marked reserved, then mark only `.Usable` frames as free.
-		var f: I64 = 0
-		for f < frames {
-			let w = f / 64
-			let b = (f % 64) as U64
-			fa.bitmap[w] = fa.bitmap[w] | (1u64 << b)
-			f += 1
+		var fa = FrameAllocator{
+			basePhysAddr: base
+			totalFrames: frames
+			freeFrames: 0
+			extentCount: 0
+			extents: Array.Zero()
+			allocCount: 0u64
+			freeCount: 0u64
 		}
-		fa.freeFrames = 0
-
 		i = 0
-		for i < boot.memRegionCount {
-			let r = boot.memRegions[i]
+		for i < regionCount {
+			let r = boot.RegionAt(i)
 			if r.kind == .Usable {
 				let alignedStart = r.baseAddr + PAGE_SIZE - 1u64 & ~(PAGE_SIZE - 1u64)
 				let alignedEnd = r.baseAddr + r.length & ~(PAGE_SIZE - 1u64)
-				var cur = alignedStart
-				for cur < alignedEnd {
-					if cur >= base {
-						let idx = ((cur - base) / PAGE_SIZE) as I64
-						if idx >= 0 && idx < frames {
-							let w = idx / 64
-							let b = (idx % 64) as U64
-							if (fa.bitmap[w] & (1u64 << b)) != 0u64 {
-								fa.bitmap[w] = fa.bitmap[w] & ~(1u64 << b)
-								fa.freeFrames += 1
-							}
-						}
+				if alignedEnd > alignedStart && alignedStart >= base {
+					let startIdx = ((alignedStart - base) / PAGE_SIZE) as I64
+					let count = ((alignedEnd - alignedStart) / PAGE_SIZE) as I64
+					if count > 0 {
+						try fa.InsertFreeExtent(startIdx, count)
 					}
-					cur += PAGE_SIZE
 				}
 			}
 			i += 1
@@ -126,6 +117,27 @@ def FrameAllocator {
 			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: no aligned usable 4 KiB frames available"))
 		}
 		.Ok(fa)
+	}
+
+	/// Dynamically expands managed physical memory with an additional aligned free region.
+	pub fun AddManagedRegion(var self, basePhysAddr: U64, frameCount: I64) -> Unit ! arch.OsError {
+		if (basePhysAddr & PAGE_SIZE - 1u64) != 0u64 {
+			return .Err(arch.NewOsError(.AlignmentFault, "lin-os.mm: added region not 4 KiB aligned"))
+		}
+		if frameCount <= 0 || basePhysAddr < self.basePhysAddr {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: added region out of managed address space"))
+		}
+		let maxFrames = (0xFFFF_FFFF_FFFF_FFFFu64 - basePhysAddr) / PAGE_SIZE
+		if frameCount as U64 > maxFrames {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: added region address overflow"))
+		}
+		let relStart = ((basePhysAddr - self.basePhysAddr) / PAGE_SIZE) as I64
+		let relEnd = relStart + frameCount
+		try self.InsertFreeExtent(relStart, frameCount)
+		if relEnd > self.totalFrames {
+			self.totalFrames = relEnd
+		}
+		.Ok(.())
 	}
 
 	/// Marks all frames overlapping `[physAddr, physAddr + byteLen)` as reserved (allocated).
@@ -138,55 +150,75 @@ def FrameAllocator {
 		}
 		let start = physAddr & ~(PAGE_SIZE - 1u64)
 		let endAddr = physAddr + byteLen + PAGE_SIZE - 1u64 & ~(PAGE_SIZE - 1u64)
-		var cur = start
-		for cur < endAddr {
-			if cur >= self.basePhysAddr {
-				let idx = ((cur - self.basePhysAddr) / PAGE_SIZE) as I64
-				if idx >= 0 && idx < self.totalFrames {
-					let w = idx / 64
-					let b = (idx % 64) as U64
-					if (self.bitmap[w] & (1u64 << b)) == 0u64 {
-						self.bitmap[w] = self.bitmap[w] | (1u64 << b)
-						self.freeFrames -= 1
-					}
-				}
+		if endAddr <= self.basePhysAddr {
+			return .Ok(.())
+		}
+		let clippedStart = if start < self.basePhysAddr {
+			self.basePhysAddr
+		} else {
+			start
+		}
+		let reqStart = ((clippedStart - self.basePhysAddr) / PAGE_SIZE) as I64
+		let reqEnd = ((endAddr - self.basePhysAddr) / PAGE_SIZE) as I64
+		if reqEnd <= reqStart {
+			return .Ok(.())
+		}
+		var i: I64 = 0
+		for i < self.extentCount {
+			let ext = self.extents[i]
+			let extEnd = ext.startFrame + ext.frameCount
+			if extEnd <= reqStart {
+				i += 1
+				continue
 			}
-			cur += PAGE_SIZE
+			if ext.startFrame >= reqEnd {
+				break
+			}
+			let ovStart = if ext.startFrame > reqStart {
+				ext.startFrame
+			} else {
+				reqStart
+			}
+			let ovEnd = if extEnd < reqEnd { extEnd } else { reqEnd }
+			let removed = ovEnd - ovStart
+			if ovStart == ext.startFrame && ovEnd == extEnd {
+				self.RemoveExtentAt(i)
+				self.freeFrames -= removed
+			} else if ovStart == ext.startFrame {
+				self.extents[i] = PhysExtent{ startFrame: ovEnd; frameCount: extEnd - ovEnd }
+				self.freeFrames -= removed
+				i += 1
+			} else if ovEnd == extEnd {
+				self.extents[i] = PhysExtent{ startFrame: ext.startFrame; frameCount: ovStart - ext.startFrame }
+				self.freeFrames -= removed
+				i += 1
+			} else {
+				if self.extentCount >= MAX_FREE_EXTENTS {
+					return .Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: free extent table full during ReserveRange"))
+				}
+				self.extents[i] = PhysExtent{ startFrame: ext.startFrame; frameCount: ovStart - ext.startFrame }
+				self.InsertExtentAt(i + 1, PhysExtent{ startFrame: ovEnd; frameCount: extEnd - ovEnd })
+				self.freeFrames -= removed
+				i += 2
+			}
 		}
 		.Ok(.())
 	}
 
-	/// Allocates a single 4 KiB physical frame and returns its physical base address.
+	/// Allocates a single 4 KiB physical frame in O(1) time and returns its physical base address.
 	pub fun AllocFrame(var self) -> U64 ! arch.OsError {
-		if self.freeFrames <= 0 {
+		if self.freeFrames <= 0 || self.extentCount <= 0 {
 			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: physical frame allocator exhausted"))
 		}
-		let wordCount = (self.totalFrames + 63) / 64
-		let startWord = self.nextHint / 64 % wordCount
-		var step: I64 = 0
-		for step < wordCount {
-			let w = (startWord + step) % wordCount
-			let bits = self.bitmap[w]
-			if bits != 0xFFFF_FFFF_FFFF_FFFFu64 {
-				var bit: I64 = 0
-				for bit < 64 {
-					let mask = 1u64 << (bit as U64)
-					if (bits & mask) == 0u64 {
-						let frameIdx = w * 64 + bit
-						if frameIdx < self.totalFrames {
-							self.bitmap[w] = bits | mask
-							self.freeFrames -= 1
-							self.allocCount += 1u64
-							self.nextHint = (frameIdx + 1) % self.totalFrames
-							return .Ok(self.basePhysAddr + frameIdx as U64 * PAGE_SIZE)
-						}
-					}
-					bit += 1
-				}
-			}
-			step += 1
+		let frameIdx = self.extents[0].startFrame
+		self.extents[0].startFrame += 1
+		self.extents[0].frameCount -= 1
+		if self.extents[0].frameCount == 0 {
+			self.RemoveExtentAt(0)
 		}
-		.Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: no free physical frame found"))
+		self.freeFrames -= 1
+		self.allocCount += 1u64
+		.Ok(self.basePhysAddr + frameIdx as U64 * PAGE_SIZE)
 	}
 
 	/// Allocates `count` contiguous 4 KiB physical frames and returns the base physical address.
@@ -194,38 +226,26 @@ def FrameAllocator {
 		if count <= 0 || count > self.freeFrames {
 			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: insufficient contiguous physical frames"))
 		}
-		var runStart: I64 = 0
-		var runLen: I64 = 0
-		var idx: I64 = 0
-		for idx < self.totalFrames {
-			let w = idx / 64
-			let b = (idx % 64) as U64
-			if (self.bitmap[w] & (1u64 << b)) == 0u64 {
-				if runLen == 0 {
-					runStart = idx
+		var i: I64 = 0
+		for i < self.extentCount {
+			if self.extents[i].frameCount >= count {
+				let frameIdx = self.extents[i].startFrame
+				self.extents[i].startFrame += count
+				self.extents[i].frameCount -= count
+				if self.extents[i].frameCount == 0 {
+					self.RemoveExtentAt(i)
 				}
-				runLen += 1
-				if runLen == count {
-					var k: I64 = 0
-					for k < count {
-						let f = runStart + k
-						self.bitmap[f / 64] = self.bitmap[f / 64] | (1u64 << ((f % 64) as U64))
-						k += 1
-					}
-					self.freeFrames -= count
-					self.allocCount += count as U64
-					self.nextHint = (runStart + count) % self.totalFrames
-					return .Ok(self.basePhysAddr + runStart as U64 * PAGE_SIZE)
-				}
-			} else {
-				runLen = 0
+				self.freeFrames -= count
+				self.allocCount += count as U64
+				return .Ok(self.basePhysAddr + frameIdx as U64 * PAGE_SIZE)
 			}
-			idx += 1
+			i += 1
 		}
 		.Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: fragmented physical memory cannot satisfy contiguous request"))
 	}
 
-	/// Frees a previously allocated 4 KiB physical frame (rejects unaligned, out-of-range, or double-free).
+	/// Frees a previously allocated 4 KiB physical frame, coalescing adjacent extents and
+	/// rejecting unaligned, out-of-range, or double-free requests.
 	pub fun FreeFrame(var self, physAddr: U64) -> Unit ! arch.OsError {
 		if (physAddr & PAGE_SIZE - 1u64) != 0u64 {
 			return .Err(arch.NewOsError(.AlignmentFault, "lin-os.mm: free physical address not 4 KiB aligned"))
@@ -237,17 +257,8 @@ def FrameAllocator {
 		if idx < 0 || idx >= self.totalFrames {
 			return .Err(arch.NewOsError(.OutOfRange, "lin-os.mm: physical frame index out of range"))
 		}
-		let w = idx / 64
-		let mask = 1u64 << ((idx % 64) as U64)
-		if (self.bitmap[w] & mask) == 0u64 {
-			return .Err(arch.NewOsError(.InvalidState, "lin-os.mm: double free of physical frame"))
-		}
-		self.bitmap[w] = self.bitmap[w] & ~mask
-		self.freeFrames += 1
+		try self.InsertFreeExtent(idx, 1)
 		self.freeCount += 1u64
-		if idx < self.nextHint {
-			self.nextHint = idx
-		}
 		.Ok(.())
 	}
 
@@ -260,7 +271,76 @@ def FrameAllocator {
 		if idx < 0 || idx >= self.totalFrames {
 			return false
 		}
-		(self.bitmap[idx / 64] & (1u64 << ((idx % 64) as U64))) != 0u64
+		!self.IsFrameFree(idx)
+	}
+
+	fun IsFrameFree(self, frameIdx: I64) -> Bool {
+		var i: I64 = 0
+		for i < self.extentCount {
+			let ext = self.extents[i]
+			if frameIdx < ext.startFrame {
+				return false
+			}
+			if frameIdx < ext.startFrame + ext.frameCount {
+				return true
+			}
+			i += 1
+		}
+		false
+	}
+
+	fun InsertFreeExtent(var self, startFrame: I64, count: I64) -> Unit ! arch.OsError {
+		let endFrame = startFrame + count
+		var pos: I64 = 0
+		for pos < self.extentCount {
+			let ext = self.extents[pos]
+			let extEnd = ext.startFrame + ext.frameCount
+			if startFrame < extEnd && ext.startFrame < endFrame {
+				return .Err(arch.NewOsError(.InvalidState, "lin-os.mm: double free of physical frame"))
+			}
+			if endFrame <= ext.startFrame {
+				break
+			}
+			pos += 1
+		}
+		let mergeLeft = pos > 0 && self.extents[pos - 1].startFrame + self.extents[pos - 1].frameCount == startFrame
+		let mergeRight = pos < self.extentCount && endFrame == self.extents[pos].startFrame
+		if mergeLeft && mergeRight {
+			self.extents[pos - 1].frameCount += count + self.extents[pos].frameCount
+			self.RemoveExtentAt(pos)
+		} else if mergeLeft {
+			self.extents[pos - 1].frameCount += count
+		} else if mergeRight {
+			self.extents[pos].startFrame = startFrame
+			self.extents[pos].frameCount += count
+		} else {
+			if self.extentCount >= MAX_FREE_EXTENTS {
+				return .Err(arch.NewOsError(.OutOfMemory, "lin-os.mm: free extent table full"))
+			}
+			self.InsertExtentAt(pos, PhysExtent{ startFrame: startFrame; frameCount: count })
+		}
+		self.freeFrames += count
+		.Ok(.())
+	}
+
+	fun InsertExtentAt(var self, pos: I64, ext: PhysExtent) {
+		var i = self.extentCount
+		for i > pos {
+			self.extents[i] = self.extents[i - 1]
+			i -= 1
+		}
+		self.extents[pos] = ext
+		self.extentCount += 1
+	}
+
+	fun RemoveExtentAt(var self, pos: I64) {
+		var i = pos
+		for i + 1 < self.extentCount {
+			self.extents[i] = self.extents[i + 1]
+			i += 1
+		}
+		self.extentCount -= 1
+		self.extents[self.extentCount] = PhysExtent{ startFrame: 0; frameCount: 0 }
 	}
 
 	pub fun BasePhysAddr(self) -> U64 {
@@ -277,6 +357,10 @@ def FrameAllocator {
 
 	pub fun UsedFrames(self) -> I64 {
 		self.totalFrames - self.freeFrames
+	}
+
+	pub fun ExtentCount(self) -> I64 {
+		self.extentCount
 	}
 
 	pub fun TotalBytes(self) -> U64 {

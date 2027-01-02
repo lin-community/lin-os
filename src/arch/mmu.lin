@@ -1,0 +1,232 @@
+//! Hardware-neutral MMU permission flags, W^X policy validation, architecture-specific
+//! PTE bit encoding for x86_64 / AArch64 / RISC-V Sv39 / LoongArch64, and IOMMU domain stub (`@file:NoGC`).
+@file:NoGC
+
+/// Hardware-neutral MMU permission and memory attribute bitflags.
+pub const MMU_READ: U32 = 1u32 << 0u32
+pub const MMU_WRITE: U32 = 1u32 << 1u32
+pub const MMU_EXEC: U32 = 1u32 << 2u32
+pub const MMU_USER: U32 = 1u32 << 3u32
+pub const MMU_DEVICE: U32 = 1u32 << 4u32
+pub const MMU_NOCACHE: U32 = 1u32 << 5u32
+pub const MMU_GLOBAL: U32 = 1u32 << 6u32
+pub const MMU_GUARD: U32 = 1u32 << 7u32
+
+const ARCH_PTE_ADDR_MASK: U64 = 0x000F_FFFF_FFFF_F000u64
+
+/// Hardware-neutral virtual memory mapping flags translated across x86_64, AArch64, RISC-V, and LoongArch64.
+pub struct MmuFlags {
+	pub bits: U32
+}
+
+def MmuFlags: Eq {
+	pub fun Eq(self, other: MmuFlags) -> Bool {
+		self.bits == other.bits
+	}
+
+	pub fun FromBits(bits: U32) -> MmuFlags {
+		MmuFlags{ bits: bits }
+	}
+
+	pub fun KernelRo() -> MmuFlags {
+		MmuFlags{ bits: MMU_READ | MMU_GLOBAL }
+	}
+
+	pub fun KernelRw() -> MmuFlags {
+		MmuFlags{ bits: MMU_READ | MMU_WRITE | MMU_GLOBAL }
+	}
+
+	pub fun KernelRx() -> MmuFlags {
+		MmuFlags{ bits: MMU_READ | MMU_EXEC | MMU_GLOBAL }
+	}
+
+	pub fun UserRo() -> MmuFlags {
+		MmuFlags{ bits: MMU_READ | MMU_USER }
+	}
+
+	pub fun UserRw() -> MmuFlags {
+		MmuFlags{ bits: MMU_READ | MMU_WRITE | MMU_USER }
+	}
+
+	pub fun UserRx() -> MmuFlags {
+		MmuFlags{ bits: MMU_READ | MMU_EXEC | MMU_USER }
+	}
+
+	pub fun DeviceMmio() -> MmuFlags {
+		MmuFlags{ bits: MMU_READ | MMU_WRITE | MMU_DEVICE | MMU_NOCACHE | MMU_GLOBAL }
+	}
+
+	pub fun Guard() -> MmuFlags {
+		MmuFlags{ bits: MMU_GUARD }
+	}
+
+	pub fun HasRead(self) -> Bool {
+		(self.bits & MMU_READ) != 0u32
+	}
+
+	pub fun HasWrite(self) -> Bool {
+		(self.bits & MMU_WRITE) != 0u32
+	}
+
+	pub fun HasExec(self) -> Bool {
+		(self.bits & MMU_EXEC) != 0u32
+	}
+
+	pub fun HasUser(self) -> Bool {
+		(self.bits & MMU_USER) != 0u32
+	}
+
+	pub fun HasDevice(self) -> Bool {
+		(self.bits & MMU_DEVICE) != 0u32
+	}
+
+	pub fun HasNoCache(self) -> Bool {
+		(self.bits & MMU_NOCACHE) != 0u32
+	}
+
+	pub fun HasGlobal(self) -> Bool {
+		(self.bits & MMU_GLOBAL) != 0u32
+	}
+
+	pub fun IsGuard(self) -> Bool {
+		(self.bits & MMU_GUARD) != 0u32
+	}
+
+	/// Returns `true` iff the flags respect the Write-XOR-Execute (`W^X`) security invariant.
+	pub fun IsWxValid(self) -> Bool {
+		!(self.HasWrite() && self.HasExec())
+	}
+
+	/// Encodes hardware-neutral `MmuFlags` + 4 KiB-aligned `physAddr` into an arch-native 64-bit PTE.
+	pub fun EncodeArchPte(self, arch: ArchKind, physAddr: U64) -> U64 ! OsError {
+		if (physAddr & 0xFFFu64) != 0u64 {
+			return .Err(NewOsError(.AlignmentFault, "lin-os.arch: physical address not 4 KiB aligned"))
+		}
+		if (physAddr & ~ARCH_PTE_ADDR_MASK) != 0u64 {
+			return .Err(NewOsError(.OutOfRange, "lin-os.arch: physical address exceeds PTE range"))
+		}
+		if !self.IsWxValid() {
+			return .Err(NewOsError(.WxViolation, "lin-os.arch: W^X violation in MmuFlags"))
+		}
+		if self.IsGuard() {
+			return .Ok(0u64)
+		}
+		let pa = physAddr & ARCH_PTE_ADDR_MASK
+		match arch {
+			.X86_64 => .Ok(EncodeX86Pte(self, pa))
+			.Aarch64 => .Ok(EncodeAarch64Pte(self, pa))
+			.Riscv64 => .Ok(EncodeRiscvPte(self, pa))
+			.LoongArch64 => .Ok(EncodeLoongArchPte(self, pa))
+		}
+	}
+}
+
+fun EncodeX86Pte(f: MmuFlags, pa: U64) -> U64 {
+	var pte = pa | 1u64 // Present
+	if f.HasWrite() {
+		pte = pte | (1u64 << 1u64)
+	}
+	if f.HasUser() {
+		pte = pte | (1u64 << 2u64)
+	}
+	if f.HasNoCache() || f.HasDevice() {
+		pte = pte | (1u64 << 4u64) // PCD
+	}
+	if f.HasGlobal() {
+		pte = pte | (1u64 << 8u64)
+	}
+	if !f.HasExec() {
+		pte = pte | (1u64 << 63u64) // NX
+	}
+	pte
+}
+
+fun EncodeAarch64Pte(f: MmuFlags, pa: U64) -> U64 {
+	var pte = pa | 3u64 | (1u64 << 10u64) // Valid + Page + AF
+	if f.HasDevice() || f.HasNoCache() {
+		pte = pte | (1u64 << 2u64) // AttrIndx[1] = Device-nGnRnE
+	}
+	if f.HasUser() && f.HasWrite() {
+		pte = pte | (1u64 << 6u64) // AP = 01 (EL0 RW)
+	} else if f.HasUser() {
+		pte = pte | (3u64 << 6u64) // AP = 11 (EL0 RO)
+	} else if !f.HasWrite() {
+		pte = pte | (2u64 << 6u64) // AP = 10 (EL1 RO)
+	}
+	if !f.HasGlobal() {
+		pte = pte | (1u64 << 11u64) // nG
+	}
+	if !f.HasExec() {
+		pte = pte | (1u64 << 53u64) | (1u64 << 54u64) // PXN | UXN
+	} else if f.HasUser() {
+		pte = pte | (1u64 << 53u64) // PXN for user exec pages
+	} else {
+		pte = pte | (1u64 << 54u64) // UXN for kernel exec pages
+	}
+	pte
+}
+
+fun EncodeRiscvPte(f: MmuFlags, pa: U64) -> U64 {
+	var pte = ((pa >> 12u64) << 10u64) | 1u64 // V
+	if f.HasRead() {
+		pte = pte | (1u64 << 1u64)
+	}
+	if f.HasWrite() {
+		pte = pte | (1u64 << 2u64)
+	}
+	if f.HasExec() {
+		pte = pte | (1u64 << 3u64)
+	}
+	if f.HasUser() {
+		pte = pte | (1u64 << 4u64)
+	}
+	if f.HasGlobal() {
+		pte = pte | (1u64 << 5u64)
+	}
+	pte | (1u64 << 6u64) | (1u64 << 7u64) // A | D
+}
+
+fun EncodeLoongArchPte(f: MmuFlags, pa: U64) -> U64 {
+	var pte = pa | 1u64 | (1u64 << 7u64) // V | P
+	if f.HasWrite() {
+		pte = pte | (1u64 << 1u64) | (1u64 << 8u64) // D | W
+	}
+	if f.HasUser() {
+		pte = pte | (3u64 << 2u64) // PLV = 3 (user)
+	}
+	if !f.HasDevice() && !f.HasNoCache() {
+		pte = pte | (1u64 << 4u64) // MAT = 1 (Coherent Cached)
+	}
+	if f.HasGlobal() {
+		pte = pte | (1u64 << 6u64) // G
+	}
+	if !f.HasRead() {
+		pte = pte | (1u64 << 61u64) // NR
+	}
+	if !f.HasExec() {
+		pte = pte | (1u64 << 62u64) // NX
+	}
+	pte
+}
+
+/// Hardware-neutral IOMMU DMA isolation domain stub (VT-d / SMMU / RISC-V IOMMU).
+pub struct IommuDomain {
+	pub domainId: U32
+	pub rootTablePhys: U64
+	pub active: Bool
+	pub mappedPages: I64
+}
+
+def IommuDomain {
+	pub fun New(domainId: U32, rootTablePhys: U64) -> IommuDomain ! OsError {
+		if (rootTablePhys & 0xFFFu64) != 0u64 {
+			return .Err(NewOsError(.AlignmentFault, "lin-os.arch: IOMMU root table not 4 KiB aligned"))
+		}
+		.Ok(IommuDomain{
+			domainId: domainId
+			rootTablePhys: rootTablePhys
+			active: true
+			mappedPages: 0
+		})
+	}
+}

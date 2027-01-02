@@ -1,0 +1,332 @@
+//! Per-process capability handle table (`HandleTable`) enforcing explicit rights
+//! (`R | W | X | GRANT | REVOKE`), monotonic grant attenuation, cascading revocation,
+//! and process-exit cleanup (`@file:NoGC`, `0` unsafe, Layer 2).
+@file:NoGC
+
+import lin_os.arch
+
+/// Maximum concurrent capability handles managed per `HandleTable`.
+pub const MAX_CAP_HANDLES: I64 = 64
+
+/// Capability rights bitflags attached to every handle entry.
+pub const CAP_RIGHT_READ: U32 = 1u32 << 0u32
+pub const CAP_RIGHT_WRITE: U32 = 1u32 << 1u32
+pub const CAP_RIGHT_EXEC: U32 = 1u32 << 2u32
+pub const CAP_RIGHT_GRANT: U32 = 1u32 << 3u32
+pub const CAP_RIGHT_REVOKE: U32 = 1u32 << 4u32
+pub const CAP_RIGHT_ALL: U32 = CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_EXEC | CAP_RIGHT_GRANT | CAP_RIGHT_REVOKE
+
+/// Kernel object classification referenced by a capability handle.
+pub enum HandleKind {
+	Empty
+	File
+	Dir
+	Socket
+	Pipe
+	Shm
+	Irq
+	Mmio
+	Display
+	Process
+}
+
+def HandleKind: Eq, ToString {
+	pub fun Code(self) -> U8 {
+		match self {
+			.Empty => 0u8
+			.File => 1u8
+			.Dir => 2u8
+			.Socket => 3u8
+			.Pipe => 4u8
+			.Shm => 5u8
+			.Irq => 6u8
+			.Mmio => 7u8
+			.Display => 8u8
+			.Process => 9u8
+		}
+	}
+
+	pub fun Eq(self, other: HandleKind) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Empty => "empty"
+			.File => "file"
+			.Dir => "dir"
+			.Socket => "socket"
+			.Pipe => "pipe"
+			.Shm => "shm"
+			.Irq => "irq"
+			.Mmio => "mmio"
+			.Display => "display"
+			.Process => "process"
+		}
+	}
+}
+
+/// Single capability descriptor stored inside `HandleTable`.
+pub struct HandleEntry {
+	pub inUse: Bool
+	pub revoked: Bool
+	pub kind: HandleKind
+	pub objPtr: U64
+	pub rights: U32
+	pub ownerPid: I32
+	pub parentHandle: I32
+	pub generation: U32
+}
+
+def HandleEntry {
+	pub fun Empty() -> HandleEntry {
+		HandleEntry{
+			inUse: false
+			revoked: false
+			kind: .Empty
+			objPtr: 0u64
+			rights: 0u32
+			ownerPid: -1i32
+			parentHandle: -1i32
+			generation: 0u32
+		}
+	}
+}
+
+/// Deterministic zero-GC capability handle table with rights checks, attenuated grant,
+/// revocation, and owner-scoped exit cleanup.
+pub struct HandleTable {
+	entries: Array[HandleEntry, 64]
+	liveCount: I64
+	nextGen: U32
+	pub revokedCount: U64
+	pub grantedCount: U64
+	pub closedCount: U64
+}
+
+def HandleTable {
+	/// Creates an empty capability handle table.
+	pub fun New() -> HandleTable {
+		var entries: Array[HandleEntry, 64] = Array.Zero()
+		var i: I64 = 0
+		for i < MAX_CAP_HANDLES {
+			entries[i] = HandleEntry.Empty()
+			i += 1
+		}
+		HandleTable{
+			entries: entries
+			liveCount: 0
+			nextGen: 1u32
+			revokedCount: 0u64
+			grantedCount: 0u64
+			closedCount: 0u64
+		}
+	}
+
+	/// Inserts a new root capability handle for `ownerPid`, returning handle ID `0..63`.
+	pub fun Insert(var self, kind: HandleKind, objPtr: U64, rights: U32, ownerPid: I32) -> I32 ! arch.OsError {
+		if kind == .Empty {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.cap: cannot insert Empty handle kind"))
+		}
+		if (rights & ~CAP_RIGHT_ALL) != 0u32 {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.cap: unknown capability right bits"))
+		}
+		let slot = self.FindFreeSlot()
+		if slot < 0 {
+			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.cap: capability handle table full"))
+		}
+		let gen = self.nextGen
+		self.nextGen += 1u32
+		self.entries[slot] = HandleEntry{
+			inUse: true
+			revoked: false
+			kind: kind
+			objPtr: objPtr
+			rights: rights
+			ownerPid: ownerPid
+			parentHandle: -1i32
+			generation: gen
+		}
+		self.liveCount += 1
+		.Ok(slot as I32)
+	}
+
+	/// Looks up an active handle, failing closed with `BadFd` if absent or `CapRevoked` if revoked.
+	pub fun Lookup(self, handleId: I32) -> HandleEntry ! arch.OsError {
+		let idx = handleId as I64
+		if idx < 0 || idx >= MAX_CAP_HANDLES {
+			return .Err(arch.NewOsError(.BadFd, "lin-os.cap: handle index out of range"))
+		}
+		let ent = self.entries[idx]
+		if !ent.inUse {
+			if ent.revoked {
+				return .Err(arch.NewOsError(.CapRevoked, "lin-os.cap: handle has been revoked"))
+			}
+			return .Err(arch.NewOsError(.BadFd, "lin-os.cap: handle is not open"))
+		}
+		if ent.revoked {
+			return .Err(arch.NewOsError(.CapRevoked, "lin-os.cap: handle has been revoked"))
+		}
+		.Ok(ent)
+	}
+
+	/// Validates that `handleId` is active, not revoked, matches `expectedKind`, and possesses
+	/// every bit in `requiredRights`.
+	pub fun CheckRights(
+		self,
+		handleId: I32,
+		expectedKind: HandleKind,
+		requiredRights: U32,
+	) -> HandleEntry ! arch.OsError {
+		let ent = try self.Lookup(handleId)
+		if ent.kind != expectedKind {
+			return .Err(arch.NewOsError(.InvalidInput, "lin-os.cap: handle kind mismatch"))
+		}
+		if (ent.rights & requiredRights) != requiredRights {
+			return .Err(arch.NewOsError(.CapDenied, "lin-os.cap: insufficient handle capability rights"))
+		}
+		.Ok(ent)
+	}
+
+	/// Derives a child capability handle for `targetPid` from `srcHandleId`.
+	/// Requires `CAP_RIGHT_GRANT` on `srcHandleId` and forbids rights escalation (`newRights <= src.rights`).
+	pub fun Grant(var self, srcHandleId: I32, targetPid: I32, newRights: U32) -> I32 ! arch.OsError {
+		let src = try self.Lookup(srcHandleId)
+		if (src.rights & CAP_RIGHT_GRANT) == 0u32 {
+			return .Err(arch.NewOsError(.CapDenied, "lin-os.cap: source handle lacks GRANT right"))
+		}
+		if (newRights & ~src.rights) != 0u32 {
+			return .Err(arch.NewOsError(.CapDenied, "lin-os.cap: cannot escalate capability rights on grant"))
+		}
+		let slot = self.FindFreeSlot()
+		if slot < 0 {
+			return .Err(arch.NewOsError(.OutOfMemory, "lin-os.cap: capability handle table full"))
+		}
+		let gen = self.nextGen
+		self.nextGen += 1u32
+		self.entries[slot] = HandleEntry{
+			inUse: true
+			revoked: false
+			kind: src.kind
+			objPtr: src.objPtr
+			rights: newRights
+			ownerPid: targetPid
+			parentHandle: srcHandleId
+			generation: gen
+		}
+		self.liveCount += 1
+		self.grantedCount += 1u64
+		.Ok(slot as I32)
+	}
+
+	/// Revokes `handleId` (requires `CAP_RIGHT_REVOKE`) and cascades revocation to all derived
+	/// child handles referencing the same `(kind, objPtr)` lineage.
+	pub fun Revoke(var self, handleId: I32) -> Unit ! arch.OsError {
+		let ent = try self.Lookup(handleId)
+		if (ent.rights & CAP_RIGHT_REVOKE) == 0u32 {
+			return .Err(arch.NewOsError(.CapDenied, "lin-os.cap: handle lacks REVOKE right"))
+		}
+		let idx = handleId as I64
+		self.entries[idx].revoked = true
+		self.entries[idx].inUse = false
+		self.liveCount -= 1
+		self.revokedCount += 1u64
+
+		// Cascade revocation to any live handle derived from `handleId`.
+		var i: I64 = 0
+		for i < MAX_CAP_HANDLES {
+			if self.entries[i].inUse && self.entries[i].parentHandle == handleId {
+				self.entries[i].revoked = true
+				self.entries[i].inUse = false
+				self.liveCount -= 1
+				self.revokedCount += 1u64
+			}
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Closes `handleId` and clears its slot so it can be reused.
+	pub fun Close(var self, handleId: I32) -> Unit ! arch.OsError {
+		let idx = handleId as I64
+		if idx < 0 || idx >= MAX_CAP_HANDLES {
+			return .Err(arch.NewOsError(.BadFd, "lin-os.cap: handle index out of range"))
+		}
+		if !self.entries[idx].inUse {
+			return .Err(arch.NewOsError(.BadFd, "lin-os.cap: handle already closed or revoked"))
+		}
+		self.entries[idx] = HandleEntry.Empty()
+		self.liveCount -= 1
+		self.closedCount += 1u64
+		.Ok(.())
+	}
+
+	/// Closes and scrubs every active handle owned by `ownerPid` on process exit,
+	/// returning the number of handles reclaimed.
+	pub fun CloseAllForOwner(var self, ownerPid: I32) -> I64 {
+		var closed: I64 = 0
+		var i: I64 = 0
+		for i < MAX_CAP_HANDLES {
+			if self.entries[i].inUse && self.entries[i].ownerPid == ownerPid {
+				self.entries[i] = HandleEntry.Empty()
+				self.liveCount -= 1
+				self.closedCount += 1u64
+				closed += 1
+			}
+			i += 1
+		}
+		closed
+	}
+
+	/// Closes all active handles in the table and resets revoked tombstones.
+	pub fun CloseAll(var self) -> I64 {
+		var closed: I64 = 0
+		var i: I64 = 0
+		for i < MAX_CAP_HANDLES {
+			if self.entries[i].inUse {
+				closed += 1
+				self.closedCount += 1u64
+			}
+			self.entries[i] = HandleEntry.Empty()
+			i += 1
+		}
+		self.liveCount = 0
+		closed
+	}
+
+	/// Counts currently live handles owned by `ownerPid`.
+	pub fun CountForOwner(self, ownerPid: I32) -> I64 {
+		var n: I64 = 0
+		var i: I64 = 0
+		for i < MAX_CAP_HANDLES {
+			if self.entries[i].inUse && self.entries[i].ownerPid == ownerPid {
+				n += 1
+			}
+			i += 1
+		}
+		n
+	}
+
+	pub fun LiveCount(self) -> I64 {
+		self.liveCount
+	}
+
+	fun FindFreeSlot(self) -> I64 {
+		var i: I64 = 0
+		for i < MAX_CAP_HANDLES {
+			if !self.entries[i].inUse && !self.entries[i].revoked {
+				return i
+			}
+			i += 1
+		}
+		// Fallback: reclaim an already-revoked tombstone slot only if all clean slots are used.
+		i = 0
+		for i < MAX_CAP_HANDLES {
+			if !self.entries[i].inUse {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+}

@@ -1,8 +1,167 @@
-//! Zero-GC syscall ABI definitions, dispatch statistics, and `rtos` HAL adapters (Layer 4).
+//! Zero-GC syscall ABI definitions (legacy 0.1.x enum + domain-grouped v2.0 ABI `0x00xx..0x60xx`),
+//! dispatch statistics, and `rtos` HAL adapters (Layer 5).
 @file:NoGC
 
 import lin_os.arch
 import rtos
+
+/// Domain-grouped syscall ABI version (`major << 16 | minor`, `0x0002_0000` = v2.0).
+pub const SYSCALL_ABI_VERSION: U32 = 0x0002_0000u32
+
+/// Domain 0x00xx: Memory management syscalls.
+pub const SYS_MEM_ABI_VERSION: U32 = 0x0000u32
+pub const SYS_MEM_ALLOC_FRAME: U32 = 0x0001u32
+pub const SYS_MEM_FREE_FRAME: U32 = 0x0002u32
+pub const SYS_MEM_MAP: U32 = 0x0003u32
+pub const SYS_MEM_UNMAP: U32 = 0x0004u32
+pub const SYS_MEM_PROTECT: U32 = 0x0005u32
+pub const SYS_MEM_STATS: U32 = 0x0006u32
+
+/// Domain 0x10xx: VFS & file-handle syscalls.
+pub const SYS_VFS_OPEN: U32 = 0x1001u32
+pub const SYS_VFS_READ: U32 = 0x1002u32
+pub const SYS_VFS_WRITE: U32 = 0x1003u32
+pub const SYS_VFS_CLOSE: U32 = 0x1004u32
+pub const SYS_VFS_STAT: U32 = 0x1005u32
+pub const SYS_VFS_MKDIR_ALL: U32 = 0x1006u32
+pub const SYS_VFS_UNLINK: U32 = 0x1007u32
+pub const SYS_VFS_RENAME: U32 = 0x1008u32
+pub const SYS_VFS_READDIR: U32 = 0x1009u32
+pub const SYS_VFS_SYNC: U32 = 0x100Au32
+
+/// Domain 0x20xx: Process, thread, and futex syscalls.
+pub const SYS_PROC_GETPID: U32 = 0x2001u32
+pub const SYS_PROC_YIELD: U32 = 0x2002u32
+pub const SYS_PROC_SPAWN: U32 = 0x2003u32
+pub const SYS_PROC_EXIT: U32 = 0x2004u32
+pub const SYS_PROC_UPTIME: U32 = 0x2005u32
+pub const SYS_FUTEX_WAIT: U32 = 0x2010u32
+pub const SYS_FUTEX_WAKE: U32 = 0x2011u32
+
+/// Domain 0x30xx: Network stack syscalls.
+pub const SYS_NET_SEND: U32 = 0x3001u32
+pub const SYS_NET_RECV: U32 = 0x3002u32
+pub const SYS_NET_POLL: U32 = 0x3003u32
+pub const SYS_NET_STATS: U32 = 0x3004u32
+
+/// Domain 0x40xx: IPC ring and capability handle syscalls.
+pub const SYS_CAP_INSERT: U32 = 0x4001u32
+pub const SYS_CAP_GRANT: U32 = 0x4002u32
+pub const SYS_CAP_REVOKE: U32 = 0x4003u32
+pub const SYS_CAP_CLOSE: U32 = 0x4004u32
+pub const SYS_IPC_RING_PUSH: U32 = 0x4010u32
+pub const SYS_IPC_RING_POP: U32 = 0x4011u32
+
+/// Domain 0x50xx: Device, MMIO, IRQ, and DMA syscalls.
+pub const SYS_DEV_IRQ_STATS: U32 = 0x5001u32
+pub const SYS_DEV_IRQ_ENABLE: U32 = 0x5002u32
+pub const SYS_DEV_IRQ_DISABLE: U32 = 0x5003u32
+pub const SYS_DEV_MMIO_INFO: U32 = 0x5004u32
+pub const SYS_DEV_DMA_ALLOC: U32 = 0x5005u32
+
+/// Domain 0x60xx: Graphics display surface syscalls.
+pub const SYS_GFX_INFO: U32 = 0x6001u32
+pub const SYS_GFX_FILL: U32 = 0x6002u32
+pub const SYS_GFX_PRESENT: U32 = 0x6003u32
+
+/// Domain classification decoded from the high byte (`nr & 0xFF00`) of a v2.0 syscall number.
+pub enum SyscallDomain {
+	Mem
+	Vfs
+	Proc
+	Net
+	IpcCap
+	Dev
+	Gfx
+	Unknown
+}
+
+def SyscallDomain: Eq, ToString {
+	pub fun Code(self) -> U8 {
+		match self {
+			.Mem => 0u8
+			.Vfs => 1u8
+			.Proc => 2u8
+			.Net => 3u8
+			.IpcCap => 4u8
+			.Dev => 5u8
+			.Gfx => 6u8
+			.Unknown => 255u8
+		}
+	}
+
+	pub fun Eq(self, other: SyscallDomain) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Mem => "mem"
+			.Vfs => "vfs"
+			.Proc => "proc"
+			.Net => "net"
+			.IpcCap => "ipc_cap"
+			.Dev => "dev"
+			.Gfx => "gfx"
+			.Unknown => "unknown"
+		}
+	}
+}
+
+/// Decodes the syscall domain from a v2.0 domain-grouped syscall opcode (`0x00xx..0x60xx`).
+pub fun ClassifySyscallDomain(nr: U32) -> SyscallDomain {
+	match nr & 0xFF00u32 {
+		0x0000u32 => .Mem
+		0x1000u32 => .Vfs
+		0x2000u32 => .Proc
+		0x3000u32 => .Net
+		0x4000u32 => .IpcCap
+		0x5000u32 => .Dev
+		0x6000u32 => .Gfx
+		_ => .Unknown
+	}
+}
+
+/// Generic register-style request payload for v2.0 domain-grouped syscalls.
+pub struct DomainSyscallReq {
+	pub nr: U32
+	pub arg0: U64
+	pub arg1: U64
+	pub arg2: U64
+	pub arg3: U64
+}
+
+def DomainSyscallReq {
+	pub fun New(nr: U32, arg0: U64, arg1: U64, arg2: U64, arg3: U64) -> DomainSyscallReq {
+		DomainSyscallReq{
+			nr: nr
+			arg0: arg0
+			arg1: arg1
+			arg2: arg2
+			arg3: arg3
+		}
+	}
+}
+
+/// Standardized PAL/syscall response (`status == LIN_PAL_OK` on success, negative `LIN_PAL_ERR_*` on failure).
+pub struct DomainSyscallResp {
+	pub status: I32
+	pub value: I64
+}
+
+def DomainSyscallResp {
+	pub fun OkVal(value: I64) -> DomainSyscallResp {
+		DomainSyscallResp{ status: LIN_PAL_OK; value: value }
+	}
+
+	pub fun ErrStatus(status: I32) -> DomainSyscallResp {
+		DomainSyscallResp{ status: status; value: 0 }
+	}
+
+	pub fun IsOk(self) -> Bool {
+		self.status == LIN_PAL_OK
+	}
+}
 
 /// Kernel system call numbers supported by `LinKernel.DispatchSyscall`.
 pub enum SyscallNum {

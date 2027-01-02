@@ -1,0 +1,123 @@
+//! Hardware Abstraction Layer (HAL) device & display traits (`BlockDevice`, `NetDevice`,
+//! `VfsOps`, `DisplaySurface`) and a zero-GC in-memory `MemoryDisplaySurface` (`@file:NoGC`, `0` unsafe, Layer 2).
+@file:NoGC
+
+import lin_os.arch
+
+/// Hardware-neutral block storage device contract for kernel drivers and userland driver services.
+pub trait BlockDevice {
+	fun BlockSize(self) -> I64
+	fun BlockCount(self) -> I64
+	fun ReadBlock(self, blockId: I64, dst: Slice[U8]) -> Unit ! arch.OsError
+	fun WriteBlock(var self, blockId: I64, src: Slice[U8]) -> Unit ! arch.OsError
+	fun Flush(var self) -> Unit ! arch.OsError
+}
+
+/// Hardware-neutral Ethernet / packet network interface contract.
+pub trait NetDevice {
+	fun Mtu(self) -> I64
+	fun MacAddr(self) -> Array[U8, 6]
+	fun RecvPacket(var self, dst: Slice[U8]) -> I64 ! arch.OsError
+	fun SendPacket(var self, frame: Slice[U8]) -> I64 ! arch.OsError
+}
+
+/// Hardware-neutral VFS operations trait implemented by mountable backends (`TmpFs`, adapters).
+pub trait VfsOps {
+	fun StatSize(self, path: Slice[U8]) -> I64 ! arch.OsError
+	fun MkdirAllPath(var self, path: Slice[U8]) -> Unit ! arch.OsError
+	fun RenamePath(var self, oldPath: Slice[U8], newPath: Slice[U8]) -> Unit ! arch.OsError
+	fun UnlinkPath(var self, path: Slice[U8]) -> Unit ! arch.OsError
+	fun SyncFs(var self) -> Unit ! arch.OsError
+}
+
+/// Linear pixel framebuffer mode metadata for `DisplaySurface`.
+pub struct DisplayMode {
+	pub width: U32
+	pub height: U32
+	pub strideBytes: U32
+	pub bitsPerPixel: U8
+}
+
+/// Hardware-neutral graphics display surface contract (UEFI GOP / VirtIO-GPU / DRM-KMS stub).
+pub trait DisplaySurface {
+	fun Mode(self) -> DisplayMode
+	fun WritePixel(var self, x: U32, y: U32, rgba: U32) -> Unit ! arch.OsError
+	fun FillRect(var self, x: U32, y: U32, w: U32, h: U32, rgba: U32) -> Unit ! arch.OsError
+	fun Present(var self) -> U64 ! arch.OsError
+}
+
+/// Fixed width/height of the built-in zero-GC `MemoryDisplaySurface` (`16 × 16` RGBA = 1 KiB).
+pub const MEM_DISPLAY_WIDTH: U32 = 16u32
+pub const MEM_DISPLAY_HEIGHT: U32 = 16u32
+
+/// Compact zero-GC in-memory `DisplaySurface` implementing bounds-checked RGBA pixel writes and `Present`.
+pub struct MemoryDisplaySurface {
+	mode: DisplayMode
+	pub frameSeq: U64
+	pixels: Array[U32, 256]
+}
+
+def MemoryDisplaySurface {
+	/// Creates a zeroed `16 × 16` 32-bpp linear RGBA display surface.
+	pub fun New() -> MemoryDisplaySurface {
+		MemoryDisplaySurface{
+			mode: DisplayMode{
+				width: MEM_DISPLAY_WIDTH
+				height: MEM_DISPLAY_HEIGHT
+				strideBytes: MEM_DISPLAY_WIDTH * 4u32
+				bitsPerPixel: 32u8
+			}
+			frameSeq: 0u64
+			pixels: Array.Zero()
+		}
+	}
+
+	/// Reads the RGBA pixel at `(x, y)` with strict bounds checking.
+	pub fun ReadPixel(self, x: U32, y: U32) -> U32 ! arch.OsError {
+		if x >= self.mode.width || y >= self.mode.height {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.hal: display pixel coordinate out of bounds"))
+		}
+		let idx = (y * self.mode.width + x) as I64
+		.Ok(self.pixels[idx])
+	}
+}
+
+def MemoryDisplaySurface: DisplaySurface {
+	pub fun Mode(self) -> DisplayMode {
+		self.mode
+	}
+
+	pub fun WritePixel(var self, x: U32, y: U32, rgba: U32) -> Unit ! arch.OsError {
+		if x >= self.mode.width || y >= self.mode.height {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.hal: display pixel coordinate out of bounds"))
+		}
+		let idx = (y * self.mode.width + x) as I64
+		self.pixels[idx] = rgba
+		.Ok(.())
+	}
+
+	pub fun FillRect(var self, x: U32, y: U32, w: U32, h: U32, rgba: U32) -> Unit ! arch.OsError {
+		if x > self.mode.width || y > self.mode.height {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.hal: display rect origin out of bounds"))
+		}
+		if w > self.mode.width - x || h > self.mode.height - y {
+			return .Err(arch.NewOsError(.OutOfRange, "lin-os.hal: display rect exceeds surface bounds"))
+		}
+		var ry: U32 = 0u32
+		for ry < h {
+			var rx: U32 = 0u32
+			let rowBase = (y + ry) * self.mode.width + x
+			for rx < w {
+				self.pixels[(rowBase + rx) as I64] = rgba
+				rx += 1u32
+			}
+			ry += 1u32
+		}
+		.Ok(.())
+	}
+
+	pub fun Present(var self) -> U64 ! arch.OsError {
+		self.frameSeq += 1u64
+		.Ok(self.frameSeq)
+	}
+}

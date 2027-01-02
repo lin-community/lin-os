@@ -1,4 +1,5 @@
-//! Zero-GC interactive shell command execution helpers for `LinKernel`.
+//! Zero-GC interactive & L0 rescue kernel shell command execution helpers (`uname`, `mem`, `mm`,
+//! `ls`, `cat`, `write`, `netstat`, `ps`, `irq`, `bus`, `dmesg`, `halt`, `help`) (`@file:NoGC`, Layer 5).
 @file:NoGC
 
 import fs_bare
@@ -11,6 +12,7 @@ fun ArchNameBytes(a: arch.ArchKind) -> Slice[U8] {
 		.X86_64 => b"x86_64"
 		.Aarch64 => b"aarch64"
 		.Riscv64 => b"riscv64"
+		.LoongArch64 => b"loongarch64"
 	}
 }
 
@@ -30,8 +32,98 @@ fun TaskStateBytes(st: rtos.TaskState) -> Slice[U8] {
 	}
 }
 
-/// Executes an interactive shell command (`uname`, `mem`, `ls`, `cat`, `write`, `netstat`, `ps`, `halt`, `help`),
-/// writing human-readable ASCII output into `outBuf` and mirroring it to the UART console.
+fun FormatMemSummary(k: ^LinKernel, outBuf: Slice[U8], startPos: I64, verbose: Bool) -> I64 {
+	var pos = arch.AppendBytes(outBuf, startPos, b"frames: free=")
+	pos = arch.AppendI64Dec(outBuf, pos, k.frames.FreeFrames())
+	pos = arch.AppendBytes(outBuf, pos, b"/")
+	pos = arch.AppendI64Dec(outBuf, pos, k.frames.TotalFrames())
+	pos = arch.AppendBytes(outBuf, pos, b" (")
+	pos = arch.AppendU64Dec(outBuf, pos, k.frames.FreeBytes())
+	pos = arch.AppendBytes(outBuf, pos, b" B free)\npages: mapped=")
+	pos = arch.AppendI64Dec(outBuf, pos, k.pageTable.MappedPageCount())
+	pos = arch.AppendBytes(outBuf, pos, b" guard=")
+	pos = arch.AppendI64Dec(outBuf, pos, k.pageTable.GuardPageCount())
+	pos = arch.AppendBytes(outBuf, pos, b" tlb_flushes=")
+	pos = arch.AppendU64Dec(outBuf, pos, k.pageTable.TlbFlushes())
+	pos = arch.AppendBytes(outBuf, pos, b"\nslab: used=")
+	pos = arch.AppendI64Dec(outBuf, pos, k.slab.UsedBytes())
+	pos = arch.AppendBytes(outBuf, pos, b"/")
+	pos = arch.AppendI64Dec(outBuf, pos, k.slab.TotalBytes())
+	pos = arch.AppendBytes(outBuf, pos, b" B bump=")
+	pos = arch.AppendI64Dec(outBuf, pos, k.bump.UsedBytes())
+	pos = arch.AppendBytes(outBuf, pos, b" B\n")
+	if verbose {
+		pos = arch.AppendBytes(outBuf, pos, b"mm: extents=")
+		pos = arch.AppendI64Dec(outBuf, pos, k.frames.ExtentCount())
+		pos = arch.AppendBytes(outBuf, pos, b" pt_nodes=")
+		pos = arch.AppendI64Dec(outBuf, pos, k.pageTable.UsedTableCount())
+		pos = arch.AppendBytes(outBuf, pos, b" dynslab_pages=")
+		pos = arch.AppendI64Dec(outBuf, pos, k.dynSlab.ActivePages())
+		pos = arch.AppendBytes(outBuf, pos, b" regions=")
+		pos = arch.AppendI64Dec(outBuf, pos, k.bootInfo.RegionCount())
+		pos = arch.AppendByte(outBuf, pos, b'\n')
+	}
+	pos
+}
+
+fun FormatIrqSummary(k: ^LinKernel, outBuf: Slice[U8], startPos: I64) -> I64 {
+	var pos = arch.AppendBytes(outBuf, startPos, b"irq: enabled=")
+	pos = arch.AppendBytes(outBuf, pos, if k.irq.trapTable.interruptsEnabled {
+		b"1"
+	} else {
+		b"0"
+	})
+	pos = arch.AppendBytes(outBuf, pos, b" vectors=")
+	pos = arch.AppendI64Dec(outBuf, pos, k.irq.trapTable.RegisteredVectorCount())
+	pos = arch.AppendBytes(outBuf, pos, b" total_traps=")
+	pos = arch.AppendU64Dec(outBuf, pos, k.irq.trapTable.totalTraps)
+	pos = arch.AppendBytes(outBuf, pos, b" pendsv=")
+	pos = arch.AppendU64Dec(outBuf, pos, k.irq.trapTable.pendSvCount)
+	pos = arch.AppendBytes(outBuf, pos, b" timer=")
+	pos = arch.AppendU64Dec(outBuf, pos, k.irq.trapTable.VectorHitCount(arch.VEC_TIMER_IRQ))
+	pos = arch.AppendBytes(outBuf, pos, b" syscall=")
+	pos = arch.AppendU64Dec(outBuf, pos, k.irq.trapTable.VectorHitCount(arch.VEC_SYSCALL))
+	pos = arch.AppendBytes(outBuf, pos, b" pf=")
+	pos = arch.AppendU64Dec(outBuf, pos, k.irq.trapTable.VectorHitCount(arch.VEC_PAGE_FAULT))
+	pos = arch.AppendByte(outBuf, pos, b'\n')
+	pos
+}
+
+fun FormatBusSummary(k: ^LinKernel, outBuf: Slice[U8], startPos: I64) -> I64 {
+	let blkKind = if k.blkDev.kind == .VirtioBlk {
+		b"virtio-blk"
+	} else {
+		b"ramdisk"
+	}
+	let nicKind = if k.netDev.kind == .VirtioNet {
+		b"virtio-net"
+	} else {
+		b"loopback"
+	}
+	var pos = arch.AppendBytes(outBuf, startPos, b"bus: arch=")
+	pos = arch.AppendBytes(outBuf, pos, ArchNameBytes(k.bootInfo.arch))
+	pos = arch.AppendBytes(outBuf, pos, b" blk=")
+	pos = arch.AppendBytes(outBuf, pos, blkKind)
+	pos = arch.AppendBytes(outBuf, pos, b"(irq=")
+	pos = arch.AppendU64Dec(outBuf, pos, k.blkDev.irqLine as U64)
+	pos = arch.AppendBytes(outBuf, pos, b") nic=")
+	pos = arch.AppendBytes(outBuf, pos, nicKind)
+	pos = arch.AppendBytes(outBuf, pos, b"(irq=")
+	pos = arch.AppendU64Dec(outBuf, pos, k.netDev.irqLine as U64)
+	pos = arch.AppendBytes(outBuf, pos, b") uart_irq=")
+	pos = arch.AppendU64Dec(outBuf, pos, k.bootInfo.serial.irqLine as U64)
+	pos = arch.AppendBytes(outBuf, pos, b" fb=")
+	pos = arch.AppendU64Dec(outBuf, pos, k.bootInfo.framebuffer.width as U64)
+	pos = arch.AppendByte(outBuf, pos, b'x')
+	pos = arch.AppendU64Dec(outBuf, pos, k.bootInfo.framebuffer.height as U64)
+	pos = arch.AppendBytes(outBuf, pos, b" caps=")
+	pos = arch.AppendI64Dec(outBuf, pos, k.handles.LiveCount())
+	pos = arch.AppendByte(outBuf, pos, b'\n')
+	pos
+}
+
+/// Executes an interactive or L0 rescue shell command, writing ASCII output into `outBuf`
+/// and mirroring it to the UART console.
 fun ExecKernelShell(k: ^LinKernel, cmdLine: Slice[U8], outBuf: Slice[U8]) -> I64 ! arch.OsError {
 	let parsed = ParseShellLine(cmdLine)
 	var pos: I64 = 0
@@ -44,25 +136,19 @@ fun ExecKernelShell(k: ^LinKernel, cmdLine: Slice[U8], outBuf: Slice[U8]) -> I64
 			pos = arch.AppendBytes(outBuf, pos, b") pure-lin-microkernel\n")
 		}
 		.Mem => {
-			pos = arch.AppendBytes(outBuf, pos, b"frames: free=")
-			pos = arch.AppendI64Dec(outBuf, pos, k.frames.FreeFrames())
-			pos = arch.AppendBytes(outBuf, pos, b"/")
-			pos = arch.AppendI64Dec(outBuf, pos, k.frames.TotalFrames())
-			pos = arch.AppendBytes(outBuf, pos, b" (")
-			pos = arch.AppendU64Dec(outBuf, pos, k.frames.FreeBytes())
-			pos = arch.AppendBytes(outBuf, pos, b" B free)\npages: mapped=")
-			pos = arch.AppendI64Dec(outBuf, pos, k.pageTable.MappedPageCount())
-			pos = arch.AppendBytes(outBuf, pos, b" guard=")
-			pos = arch.AppendI64Dec(outBuf, pos, k.pageTable.GuardPageCount())
-			pos = arch.AppendBytes(outBuf, pos, b" tlb_flushes=")
-			pos = arch.AppendU64Dec(outBuf, pos, k.pageTable.TlbFlushes())
-			pos = arch.AppendBytes(outBuf, pos, b"\nslab: used=")
-			pos = arch.AppendI64Dec(outBuf, pos, k.slab.UsedBytes())
-			pos = arch.AppendBytes(outBuf, pos, b"/")
-			pos = arch.AppendI64Dec(outBuf, pos, k.slab.TotalBytes())
-			pos = arch.AppendBytes(outBuf, pos, b" B bump=")
-			pos = arch.AppendI64Dec(outBuf, pos, k.bump.UsedBytes())
-			pos = arch.AppendBytes(outBuf, pos, b" B\n")
+			pos = FormatMemSummary(k, outBuf, pos, false)
+		}
+		.Mm => {
+			pos = FormatMemSummary(k, outBuf, pos, true)
+		}
+		.Irq => {
+			pos = FormatIrqSummary(k, outBuf, pos)
+		}
+		.Bus => {
+			pos = FormatBusSummary(k, outBuf, pos)
+		}
+		.Dmesg => {
+			pos = k.CopyDmesg(outBuf)
 		}
 		.Ls => {
 			let targetPath = if parsed.arg1End > parsed.arg1Start {
@@ -172,6 +258,8 @@ fun ExecKernelShell(k: ^LinKernel, cmdLine: Slice[U8], outBuf: Slice[U8]) -> I64
 					pos = arch.AppendBytes(outBuf, pos, TaskStateBytes(st))
 					pos = arch.AppendBytes(outBuf, pos, b" ticks=")
 					pos = arch.AppendU64Dec(outBuf, pos, k.sched.TaskRunTicks(tid))
+					pos = arch.AppendBytes(outBuf, pos, b" caps=")
+					pos = arch.AppendI64Dec(outBuf, pos, k.handles.CountForOwner(tid))
 					pos = arch.AppendByte(outBuf, pos, b'\n')
 				}
 				tid += 1i32
@@ -182,7 +270,7 @@ fun ExecKernelShell(k: ^LinKernel, cmdLine: Slice[U8], outBuf: Slice[U8]) -> I64
 			pos = arch.AppendBytes(outBuf, pos, b"lin-os: system halted cleanly\n")
 		}
 		.Help => {
-			pos = arch.AppendBytes(outBuf, pos, b"commands: uname mem ls cat write netstat ps halt help\n")
+			pos = arch.AppendBytes(outBuf, pos, b"commands: uname mem mm ls cat write netstat ps irq bus dmesg halt help\n")
 		}
 		.Unknown => {
 			return .Err(arch.NewOsError(.Unsupported, "shell: unknown command"))
@@ -193,4 +281,45 @@ fun ExecKernelShell(k: ^LinKernel, cmdLine: Slice[U8], outBuf: Slice[U8]) -> I64
 		_ = k.console.WriteBytes(outBuf[0..pos])
 	}
 	.Ok(pos)
+}
+
+def LinKernel {
+	/// Appends a diagnostic log line to the bounded kernel `dmesg` buffer.
+	pub fun LogDmesg(var self, msg: Slice[U8]) {
+		let n = msg.Len()
+		if n <= 0 {
+			return
+		}
+		if self.dmesgLen + n <= DMESG_BUF_CAP {
+			self.dmesgLen = arch.AppendBytes(self.dmesgBuf.AsSlice(), self.dmesgLen, msg)
+			return
+		}
+		let keep = if n >= DMESG_BUF_CAP {
+			0
+		} else {
+			DMESG_BUF_CAP - n
+		}
+		if keep > 0 && self.dmesgLen > keep {
+			let drop = self.dmesgLen - keep
+			var i: I64 = 0
+			for i < keep {
+				self.dmesgBuf[i] = self.dmesgBuf[drop + i]
+				i += 1
+			}
+			self.dmesgLen = keep
+		} else if keep == 0 {
+			self.dmesgLen = 0
+		}
+		let start = if n > DMESG_BUF_CAP {
+			n - DMESG_BUF_CAP
+		} else {
+			0
+		}
+		self.dmesgLen = arch.AppendBytes(self.dmesgBuf.AsSlice(), self.dmesgLen, msg[start..n])
+	}
+
+	/// Copies the current `dmesg` log buffer into `dst`, returning bytes written.
+	pub fun CopyDmesg(self, dst: Slice[U8]) -> I64 {
+		arch.AppendBytes(dst, 0, self.dmesgBuf.AsSlice()[0..self.dmesgLen])
+	}
 }
